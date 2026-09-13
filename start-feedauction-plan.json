@@ -1,0 +1,17 @@
+{
+  "name": "start-feedauction",
+  "script": "start-feedauction.js",
+  "permit": "start-feedauction-permit.json",
+  "bundles": [
+    {
+      "entrypoint": "@agoric/zoe/src/contracts/i-spike/feed-auction.js",
+      "bundleID": "b1-f5a67216d7c5a2f832222a35f588df9c666531abadac1c8d1aa3e9619689ef975a19c09929822ac62a7b90abc10e498afd6e1ef83ca740b65c08826f332ab85e",
+      "fileName": "/home/ski/.agoric/cache/b1-f5a67216d7c5a2f832222a35f588df9c666531abadac1c8d1aa3e9619689ef975a19c09929822ac62a7b90abc10e498afd6e1ef83ca740b65c08826f332ab85e.json"
+    },
+    {
+      "entrypoint": "@agoric/vats/src/proposals/start-feedauction-proposal.js",
+      "bundleID": "b1-f9be03432b49cb91e587e891c521e7097dfd5fc0ddec2cc0f8dc4ab1e020473fce6165ada71bec34c622086236a156b00d187f00dbde8eea8783d3ed1f1fe63e",
+      "fileName": "/home/ski/.agoric/cache/b1-f9be03432b49cb91e587e891c521e7097dfd5fc0ddec2cc0f8dc4ab1e020473fce6165ada71bec34c622086236a156b00d187f00dbde8eea8783d3ed1f1fe63e.json"
+    }
+  ]
+}

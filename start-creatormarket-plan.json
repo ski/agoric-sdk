@@ -1,0 +1,17 @@
+{
+  "name": "start-creatormarket",
+  "script": "start-creatormarket.js",
+  "permit": "start-creatormarket-permit.json",
+  "bundles": [
+    {
+      "entrypoint": "@agoric/zoe/src/contracts/i-spike/creator-market.js",
+      "bundleID": "b1-fe33da19a6d87af8ed3a6bc93fb5912c63e8a2a25e7cc939a20ad047bce72c4e140c58ff1c3b6c7df024724a19dc1efeebd36326b33bd06acdfebe713d2ea33c",
+      "fileName": "/home/ski/.agoric/cache/b1-fe33da19a6d87af8ed3a6bc93fb5912c63e8a2a25e7cc939a20ad047bce72c4e140c58ff1c3b6c7df024724a19dc1efeebd36326b33bd06acdfebe713d2ea33c.json"
+    },
+    {
+      "entrypoint": "@agoric/vats/src/proposals/start-creatormarket-proposal.js",
+      "bundleID": "b1-1fc7bc51f23f2607326e0719d3e4dd3c4f55050fcaf241de8f2a364ec99901aa3019a99bccddab48ba9448dafd76d756414476fa0e7e13a0530919084d7fc0ec",
+      "fileName": "/home/ski/.agoric/cache/b1-1fc7bc51f23f2607326e0719d3e4dd3c4f55050fcaf241de8f2a364ec99901aa3019a99bccddab48ba9448dafd76d756414476fa0e7e13a0530919084d7fc0ec.json"
+    }
+  ]
+}

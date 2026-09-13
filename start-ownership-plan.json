@@ -1,0 +1,17 @@
+{
+  "name": "start-ownership",
+  "script": "start-ownership.js",
+  "permit": "start-ownership-permit.json",
+  "bundles": [
+    {
+      "entrypoint": "@agoric/zoe/src/contracts/e-spike/ownership-registry-contract.js",
+      "bundleID": "b1-224a21bec077cce76b8a95338ac1bff58b2f29d6f01b2c1a888f97993ad66a00442e30e1acdd723ac4c7d03204b5aa593bfab320737275d58cd788f1defc5d53",
+      "fileName": "/home/ski/.agoric/cache/b1-224a21bec077cce76b8a95338ac1bff58b2f29d6f01b2c1a888f97993ad66a00442e30e1acdd723ac4c7d03204b5aa593bfab320737275d58cd788f1defc5d53.json"
+    },
+    {
+      "entrypoint": "@agoric/vats/src/proposals/start-ownership-proposal.js",
+      "bundleID": "b1-cb1f5c20804062fe0347d1352288010532dc7ff634db75018f4b5784ba44bb2cc54eadbcf96b7ffdeb69902e8279f940f32ffd82339fedbb1c133fdb0c72c6bc",
+      "fileName": "/home/ski/.agoric/cache/b1-cb1f5c20804062fe0347d1352288010532dc7ff634db75018f4b5784ba44bb2cc54eadbcf96b7ffdeb69902e8279f940f32ffd82339fedbb1c133fdb0c72c6bc.json"
+    }
+  ]
+}

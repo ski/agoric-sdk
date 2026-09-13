@@ -1,0 +1,17 @@
+{
+  "name": "upgrade-ownership",
+  "script": "upgrade-ownership.js",
+  "permit": "upgrade-ownership-permit.json",
+  "bundles": [
+    {
+      "entrypoint": "@agoric/zoe/src/contracts/e-spike/ownership-registry-contract.js",
+      "bundleID": "b1-224a21bec077cce76b8a95338ac1bff58b2f29d6f01b2c1a888f97993ad66a00442e30e1acdd723ac4c7d03204b5aa593bfab320737275d58cd788f1defc5d53",
+      "fileName": "/home/ski/.agoric/cache/b1-224a21bec077cce76b8a95338ac1bff58b2f29d6f01b2c1a888f97993ad66a00442e30e1acdd723ac4c7d03204b5aa593bfab320737275d58cd788f1defc5d53.json"
+    },
+    {
+      "entrypoint": "@agoric/vats/src/proposals/upgrade-ownership-proposal.js",
+      "bundleID": "b1-db915da00358a28dcbe94a9790b1a44d5c940591f885a9075559ec94536dda8105bd33efc460e58dd4b495605abf5bb5371273f1a455c0f3bc9440f958eb3ee3",
+      "fileName": "/home/ski/.agoric/cache/b1-db915da00358a28dcbe94a9790b1a44d5c940591f885a9075559ec94536dda8105bd33efc460e58dd4b495605abf5bb5371273f1a455c0f3bc9440f958eb3ee3.json"
+    }
+  ]
+}

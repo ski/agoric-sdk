@@ -1,0 +1,17 @@
+{
+  "name": "start-lending",
+  "script": "start-lending.js",
+  "permit": "start-lending-permit.json",
+  "bundles": [
+    {
+      "entrypoint": "@agoric/zoe/src/contracts/f-spike/lending-contract.js",
+      "bundleID": "b1-eb22423691a91d4439e19d345c13fedbe9234233e7009c81e59b2f5510310d9101e5eaa789d31b028cae17144d1e711a6a68b2b04cac8afa685d4bfb492f2ac4",
+      "fileName": "/home/ski/.agoric/cache/b1-eb22423691a91d4439e19d345c13fedbe9234233e7009c81e59b2f5510310d9101e5eaa789d31b028cae17144d1e711a6a68b2b04cac8afa685d4bfb492f2ac4.json"
+    },
+    {
+      "entrypoint": "@agoric/vats/src/proposals/start-lending-proposal.js",
+      "bundleID": "b1-1b31250e71405661467b64bc9459e4eb8943033cd1147d5a0b1fcde2985e40f5a53f851164606a6699de60e3be20774d1533e4b13c4e283de363bd5aebec7f06",
+      "fileName": "/home/ski/.agoric/cache/b1-1b31250e71405661467b64bc9459e4eb8943033cd1147d5a0b1fcde2985e40f5a53f851164606a6699de60e3be20774d1533e4b13c4e283de363bd5aebec7f06.json"
+    }
+  ]
+}

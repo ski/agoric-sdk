@@ -1,0 +1,17 @@
+{
+  "name": "start-editionmarket",
+  "script": "start-editionmarket.js",
+  "permit": "start-editionmarket-permit.json",
+  "bundles": [
+    {
+      "entrypoint": "@agoric/zoe/src/contracts/i-spike/edition-market.js",
+      "bundleID": "b1-c7b1e2311caafeb9a1ec9b4fcc2ecddba571996b32991ec48ed61ab28da17523d231e6e6ded5d70e9ec0c1ae517dd4983f14fad5ab76921f04c62d4a063bcfc5",
+      "fileName": "/home/ski/.agoric/cache/b1-c7b1e2311caafeb9a1ec9b4fcc2ecddba571996b32991ec48ed61ab28da17523d231e6e6ded5d70e9ec0c1ae517dd4983f14fad5ab76921f04c62d4a063bcfc5.json"
+    },
+    {
+      "entrypoint": "@agoric/vats/src/proposals/start-editionmarket-proposal.js",
+      "bundleID": "b1-505f21ed39e5fe2f94ba99515cd61f2b0808ebb287216004d1b925c468c46fc507cf2ffec6351858b2e8de5af2973f12775242529073ebf68377b3e3278349ec",
+      "fileName": "/home/ski/.agoric/cache/b1-505f21ed39e5fe2f94ba99515cd61f2b0808ebb287216004d1b925c468c46fc507cf2ffec6351858b2e8de5af2973f12775242529073ebf68377b3e3278349ec.json"
+    }
+  ]
+}
