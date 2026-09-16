@@ -108,10 +108,21 @@ const trace = makeTracer('SmrtWlt');
  * @property {InvokeEntryMessage} message object method call to make
  */
 
+/**
+ * moimoi patch (issue #239/#245) — the missing suggestIssuer from
+ * https://github.com/Agoric/agoric-sdk/issues/6132. Lets a caller introduce an issuer the wallet has never
+ * seen in agoricNames or the bank registry (e.g. a permissionlessly-minted Zoe contract asset, like an ammPool
+ * LP token) so a purse can be created for it BEFORE a payout of that brand needs one. Without this, a payout
+ * of any brand outside agoricNames/the bank registry throws "cannot find/make purse" with no recovery path.
+ * @typedef {object} SuggestIssuerAction
+ * @property {'suggestIssuer'} method BridgeAction discriminator
+ * @property {ERef<Issuer>} issuer the never-before-seen issuer to make a purse for
+ * @property {string} petname a display name for this issuer (wallet-local, confers no authority)
+ */
+
 // Discriminated union. Possible future messages types:
-// maybe suggestIssuer for https://github.com/Agoric/agoric-sdk/issues/6132
 // setting petnames and adding brands for https://github.com/Agoric/agoric-sdk/issues/6126
-/** @typedef {ExecuteOfferAction | TryExitOfferAction | InvokeStoreEntryAction} BridgeAction */
+/** @typedef {ExecuteOfferAction | TryExitOfferAction | InvokeStoreEntryAction | SuggestIssuerAction} BridgeAction */
 
 /**
  * Purses is an array to support a future requirement of multiple purses per
@@ -513,6 +524,8 @@ export const prepareSmartWallet = (baggage, shared, setTestJig) => {
       getPurseIfKnownBrand: M.call(BrandShape)
         .optional(M.eref(M.remotable()))
         .returns(M.promise()),
+      // moimoi patch (issue #239/#245) — see the SuggestIssuerAction typedef above.
+      suggestIssuer: M.call(M.eref(IssuerShape), M.string()).returns(M.promise()),
       publishCurrentState: M.call().returns(),
       watchPurse: M.call(M.eref(PurseShape)).returns(M.promise()),
       watchNextBalance: M.call(M.any(), NotifierShape, M.bigint()).returns(),
@@ -723,6 +736,39 @@ export const prepareSmartWallet = (baggage, shared, setTestJig) => {
           // NOTE: when we decentralize introduction of issuers,
           // process queued payments for this brand.
 
+          void helper.watchPurse(purse);
+          return purse;
+        },
+
+        /**
+         * moimoi patch (issue #239/#245) — the missing suggestIssuer from
+         * https://github.com/Agoric/agoric-sdk/issues/6132. Same purse-creation logic as
+         * getPurseIfKnownBrand's tail, but the issuer is supplied directly by the caller instead of looked up
+         * in agoricNames — the point being permissionlessly-minted assets (never agoricNames-registered) can
+         * still get a purse. Idempotent: a second call for an already-known brand just returns the existing
+         * purse rather than creating a duplicate.
+         * @param {ERef<Issuer>} issuerP
+         * @param {string} petname
+         */
+        async suggestIssuer(issuerP, petname) {
+          const { helper, self } = this.facets;
+          const brandToPurses = getBrandToPurses(walletPurses, self);
+          const issuer = await issuerP;
+          const brand = await E(issuer).getBrand();
+
+          if (brandToPurses.has(brand)) {
+            const purses = brandToPurses.get(brand);
+            if (purses.length > 0) {
+              return purses[0].purse;
+            }
+          }
+
+          const [displayInfo, purse] = await Promise.all([
+            E(issuer).getDisplayInfo(),
+            E(issuer).makeEmptyPurse(),
+          ]);
+          const assetInfo = { petname, brand, issuer, purse, displayInfo };
+          appendToStoredArray(brandToPurses, brand, assetInfo);
           void helper.watchPurse(purse);
           return purse;
         },
@@ -1285,6 +1331,10 @@ export const prepareSmartWallet = (baggage, shared, setTestJig) => {
                   }
                   case 'invokeEntry': {
                     return invoke.invokeEntry(action.message);
+                  }
+                  case 'suggestIssuer': {
+                    // moimoi patch (issue #239/#245) — see the SuggestIssuerAction typedef above.
+                    return facets.helper.suggestIssuer(action.issuer, action.petname);
                   }
                   default: {
                     throw Fail`invalid handle bridge action ${q(action)}`;
