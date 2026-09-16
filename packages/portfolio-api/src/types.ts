@@ -16,10 +16,15 @@ import type {
   AxelarChain,
   SupportedChain,
   YieldProtocol,
+  PortfolioPlannerAgent as PortfolioPlannerAgentValue,
 } from './constants.js';
 import type { InstrumentId } from './instruments.js';
 import type { PublishedTx } from './resolver.js';
 import type { EVMWalletUpdate, PortfolioPath } from './evm/types.ts';
+import type {
+  PortfolioAutoFeaturesExt,
+  PortfolioPermissionsExt,
+} from './portfolio-permissions.js';
 
 /**
  * Feature flags to handle contract upgrade flow compatibility.
@@ -27,6 +32,8 @@ import type { EVMWalletUpdate, PortfolioPath } from './evm/types.ts';
 export type FlowFeatures = {
   /** Control `ProgressTracker` support. */
   useProgressTracker?: boolean;
+  /** Enable experimental swap feature. */
+  experimentalSwap?: boolean;
 };
 
 /**
@@ -107,10 +114,102 @@ export type TargetAllocation = Partial<
   Record<InstrumentId | `@${AxelarChain}`, bigint>
 >;
 
+/**
+ * Outcome of an operation that may be resolved asynchronously (e.g. subject
+ * to delayed mandate validation) after it has already had some other,
+ * immediately-visible effect (such as starting a flow).
+ */
+export type OperationOutcome<Result, Error = string> =
+  | {
+      status: 'pending';
+      result?: never;
+      error?: never;
+    }
+  | {
+      status: 'ok';
+      result: Result;
+      error?: never;
+    }
+  | {
+      status: 'error';
+      result?: never;
+      error: Error;
+    };
+
+/**
+ * The delegated `SetTargetAllocation` operation that initiated a rebalance
+ * flow, carrying the proposed allocation and, independently of the flow's
+ * own execution outcome, the outcome of validating and committing that
+ * allocation as the new policy.
+ */
+export type SetTargetAllocationInitiatingOperation = {
+  type: 'setTargetAllocation';
+  targetAllocation: TargetAllocation;
+} & OperationOutcome<{ policyVersion: number }>;
+
+/**
+ * The `openPortfolio` operation that initiated a deposit flow, when it also
+ * set the portfolio's initial target allocation, carrying that proposed
+ * allocation and the outcome of committing it as the new policy.
+ */
+export type OpenPortfolioInitiatingOperation = {
+  type: 'openPortfolio';
+  targetAllocation: TargetAllocation;
+} & OperationOutcome<{ policyVersion: number }>;
+
+/** Planner-attested TVL for an instrument, in whole USD. */
+export type InstrumentTvlObservation = {
+  tvlUsd: bigint;
+};
+
+/**
+ * A location whose USDC contributes to the current portfolio value (i.e., an
+ * AssetPlaceRef that is not a seat or deposit/withdrawal location).
+ */
+export type PortfolioBalancePlaceRef = InstrumentId | InterChainAccountRef;
+
+/**
+ * Off-chain observations used to construct and vet a submitted plan.
+ * Balance values are micro-USDC.
+ */
+export type PlanObservations = {
+  balances: Partial<Record<PortfolioBalancePlaceRef, bigint>>;
+  instrumentTvls: Partial<Record<InstrumentId, InstrumentTvlObservation>>;
+};
+
 export type FlowDetail =
-  | { type: 'withdraw'; amount: NatAmount; toChain?: SupportedChain }
-  | { type: 'deposit'; amount: NatAmount; fromChain?: SupportedChain }
-  | { type: 'rebalance' }; // aka simpleRebalance
+  | {
+      type: 'withdraw';
+      amount: NatAmount;
+      toChain?: SupportedChain;
+      agent?: undefined;
+      agentMemo?: undefined;
+      initiatingOperation?: undefined;
+    }
+  | {
+      type: 'deposit';
+      amount: NatAmount;
+      fromChain?: SupportedChain;
+      agent?: undefined;
+      agentMemo?: undefined;
+      /** The operation that initiated this flow, when known. */
+      initiatingOperation?: OpenPortfolioInitiatingOperation;
+    }
+  | {
+      type: 'rebalance'; // aka simpleRebalance
+      agent?: PortfolioAgentKey;
+      agentMemo?: string;
+      /** The operation that initiated this flow, when known. */
+      initiatingOperation?: SetTargetAllocationInitiatingOperation;
+      /** Policy version current when this flow was requested. */
+      createdAtPolicyVersion?: number;
+    }
+  | {
+      type: 'claimRewards';
+      agent?: PortfolioAgentKey;
+      agentMemo?: string;
+      initiatingOperation?: undefined;
+    };
 
 /** linked list of concurrent failures, including dependencies */
 export type FlowErrors = {
@@ -134,6 +233,84 @@ export type FlowStatus =
   | { state: 'done' }
   | ({ state: 'fail' } & FlowErrors);
 
+/**
+ * Decomposed parameters for a same-chain, same-account reward-token -> stable-token
+ * swap (src === dest === `@{chain}`) routed through 1inch.
+ *
+ * Rather than forwarding an opaque calldata blob, the planner supplies the swap
+ * as named fields and the contract reconstructs the call itself, filling the
+ * fund-safety fields it controls (`dstToken` = configured stable token,
+ * `dstReceiver` = this portfolio's own account, `minReturnAmount` = the
+ * movement `amount`) and pinning the router/selector from `provider`.
+ * `executor`, `srcReceiver`, and `data` are provider route internals
+ */
+export type OneInchSwapDesc = {
+  provider: '1inch';
+  /**
+   * Reward token; becomes `desc.srcToken` and the approved spend token.
+   * The contract accepts only tokens listed in configured chain metadata with
+   * `swapFrom` usage.
+   */
+  tokenIn: `0x${string}`;
+  /**
+   * Optional stable token; becomes `desc.dstToken`. When omitted, the contract
+   * uses its configured stable token for the chain. The effective token must be
+   * listed in configured chain metadata with `swapTo` usage.
+   */
+  tokenOut?: `0x${string}`;
+  /** becomes `desc.amount` and the approved amount */
+  amountIn: bigint;
+  /** provider routing flags (e.g. 1inch `_PARTIAL_FILL`) */
+  flags: bigint;
+  /** provider route internal: the contract executing the swap */
+  executor: `0x${string}`;
+  /** provider route internal: where `tokenIn` is routed */
+  srcReceiver: `0x${string}`;
+  /** provider route internal: opaque executor calldata */
+  data: `0x${string}`;
+};
+
+/**
+ * A reward-token -> stable-token swap request. Currently only 1inch is supported;
+ * supporting another aggregator widens this to a union of per-provider descs.
+ */
+export type SwapDesc = OneInchSwapDesc;
+
+/**
+ * Swap aggregator whose API produced the swap `data`
+ */
+export type SwapProvider = SwapDesc['provider'];
+
+/**
+ * Parameters for claiming external rewards.
+ *
+ * `tokens` and `minAmounts` are common across protocols. Protocol-specific
+ * inputs are nested under a per-protocol key (e.g. `morpho`).
+ *
+ */
+export type ClaimRewardsParams = {
+  /** reward token addresses being claimed */
+  tokens: EvmAddress[];
+  /** minimum amount to claim constraint per corresponding entry in `tokens` */
+  minAmounts: bigint[];
+  /**
+   * Morpho-specific claim inputs (e.g. for the Merkle rewards distributor).
+   *
+   * Morpho rewards are distributed on-chain via a Merkle Distributor
+   * Contract. The `tokens`, `minAmounts`, and `proofs` below are
+   * obtained off-chain following Morpho's claim-rewards tutorial
+   * ({@link https://docs.morpho.org/developers/rewards/tutorials/claim-rewards/}),
+   * which queries the Merkl rewards API for the claimer's EVM address:
+   * `GET https://api.merkl.xyz/v4/users/{address}/rewards?chainId={chainId}`.
+   * Each entry of that response supplies the reward token address, the
+   * cumulative claimable amount, and the corresponding Merkle proof.
+   */
+  morpho?: {
+    /** Merkle proof per corresponding claim entry, from the Merkl rewards API */
+    proofs: `0x${string}`[][];
+  };
+};
+
 export type MovementDesc = {
   amount: NatAmount;
   src: AssetPlaceRef;
@@ -142,18 +319,23 @@ export type MovementDesc = {
   fee?: NatAmount;
   /** for example: { usdnOut: 98n } */
   detail?: Record<string, bigint>;
-  claim?: boolean;
+  /** Present only for reward-token claims. */
+  claimRewards?: ClaimRewardsParams;
+  /** Present only for reward-token -> stable-token swaps. */
+  swap?: SwapDesc;
 };
 
 export type TxPhase = 'makeSrcAccount' | 'makeDestAccount' | 'apply';
 
-export type FlowStep = {
-  /** Human readable description of how the step accomplishes the transfer from `src` to `dest` */
-  // Distinct from `Way.how` in the contract
+export type FlowStep = Pick<
+  MovementDesc,
+  'amount' | 'src' | 'dest' | 'claimRewards' | 'swap'
+> & {
+  /**
+   * Human-readable description of how the step accomplishes the transfer from
+   * `src` to `dest` (distinct from `Way.how` in the contract).
+   */
   how: string;
-  amount: NatAmount;
-  src: AssetPlaceRef;
-  dest: AssetPlaceRef;
   /**
    * A single FlowStep can have an arbitrary number of associated pendingTxs
    * entries. They are tracked by grouping them into "phases", each phase
@@ -168,7 +350,7 @@ export type FlowStep = {
    * and for each property, to have an array of zero or more TxIds.
    */
   phases?: Partial<Record<TxPhase, TxId[]>>;
-  // XXX all parts: fee etc.
+  // XXX remaining plan parts (fee, detail, etc.) could be surfaced the same way
 };
 
 /**
@@ -184,6 +366,8 @@ export type FundsFlowPlan = {
   order?: FlowStepDependency[];
 };
 
+export type FundsFlow = MovementDesc[] | FundsFlowPlan;
+
 // tx for transactions
 export type TxId = `tx${number}`;
 
@@ -194,6 +378,40 @@ export type TrafficReport = {
 
 export type PortfolioKey = `portfolio${number}`;
 export type FlowKey = `flow${number}`;
+export type PortfolioAgentKey = `agent${number}`;
+
+export type PortfolioAgentState = 'active' | 'revoked' | 'expired';
+
+export type PortfolioPlannerAgentId = typeof PortfolioPlannerAgentValue;
+export type PortfolioAgentGrantee = Bech32Address | PortfolioPlannerAgentId;
+
+export type PortfolioAgentStatus = {
+  grantee: PortfolioAgentGrantee;
+  permissions: PortfolioPermissionsExt;
+  state: PortfolioAgentState;
+  /**
+   * the policyVersion at which this agent's record was last changed
+   * May be missing on some legacy agent records
+   */
+  updatedAtPolicyVersion?: number;
+};
+
+/** Result of a `Grant` operation, referencing the resulting policyVersion. */
+export type PortfolioGrantResult = {
+  portfolioId: number;
+  policyVersion: number;
+  agentId: number;
+};
+
+/** Result of an owner-signed external delegation lifecycle operation. */
+export type PortfolioDelegationLifecycleResult = PortfolioGrantResult;
+
+/** Result of a `SetAutoFeatures` operation, referencing the resulting policyVersion. */
+export type PortfolioSetAutoFeaturesResult = {
+  portfolioId: number;
+  policyVersion: number;
+  enabledAutoFeatures: PortfolioAutoFeaturesExt;
+};
 
 export type PortfolioRemoteAccountCommonStates =
   | 'provisioning'
@@ -283,10 +501,12 @@ export type StatusFor = {
     policyVersion: number;
     /** the count of acknowledged submissions [from the planner] associated with the current policyVersion */
     rebalanceCount: number;
-    /** @deprecated in favor of flowsRunning */
+    /** The count of all flows associated with this portfolio */
     flowCount: number;
-    flowsRunning?: Record<FlowKey, FlowDetail>;
+    flowsRunning?: Record<FlowKey, FlowDetail & { awaitingSteps?: boolean }>;
+    enabledAutoFeatures?: PortfolioAutoFeaturesExt;
   };
+  portfolioAgents: Record<PortfolioAgentKey, PortfolioAgentStatus>;
   position: {
     protocol: YieldProtocol;
     accountId: AccountId;
@@ -296,6 +516,27 @@ export type StatusFor = {
   flow: FlowStatus & FlowDetail;
   flowSteps: FlowStep[];
   flowOrder: FundsFlowPlan['order'];
+};
+
+export type PortfolioSyncState = Pick<
+  StatusFor['portfolio'],
+  'policyVersion' | 'rebalanceCount'
+>;
+
+export type PortfolioDelegatedRebalanceParams = {
+  syncState: PortfolioSyncState;
+  agentMemo?: string;
+};
+
+export type PortfolioDelegatedClaimRewardsParams = {
+  syncState: PortfolioSyncState;
+  agentMemo?: string;
+};
+
+export type PortfolioDelegatedSetTargetAllocationParams = {
+  syncState: PortfolioSyncState;
+  targetAllocation: TargetAllocation;
+  agentMemo?: string;
 };
 
 /**
@@ -310,6 +551,8 @@ export type PortfolioPublishedPathTypes = {
   [K in `ymax${'0' | '1'}.portfolios.portfolio${number}`]: StatusFor['portfolio'];
 } & {
   [K in `ymax${'0' | '1'}.portfolios.portfolio${number}.positions.${string}`]: StatusFor['position'];
+} & {
+  [K in `ymax${'0' | '1'}.portfolios.portfolio${number}.agents`]: StatusFor['portfolioAgents'];
 } & {
   [K in `ymax${'0' | '1'}.portfolios.portfolio${number}.pendingTx.tx${number}`]: StatusFor['pendingTx'];
 } & {

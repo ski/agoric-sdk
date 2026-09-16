@@ -7,12 +7,14 @@
 
 import type { GuestInterface } from '@agoric/async-flow';
 import { VaultType } from '@agoric/cosmic-proto/noble/dollar/vaults/v1/vaults.js';
-import { type Amount, type Brand, type NatAmount } from '@agoric/ertp';
+import { type Brand, type NatAmount } from '@agoric/ertp';
 import {
   deeplyFulfilledObject,
   fromTypedEntries,
   makeTracer,
   objectMap,
+  partialMap,
+  typedEntries,
   type TraceLogger,
 } from '@agoric/internal';
 import type {
@@ -39,11 +41,14 @@ import { progressTrackerAsyncFlowUtils } from '@agoric/orchestration/src/utils/p
 import type { ZoeTools } from '@agoric/orchestration/src/utils/zoe-tools.js';
 import {
   TxType,
+  type ChainTokenMetadata,
+  type ClaimRewardsParams,
   type FlowConfig,
   type FlowErrors,
   type FlowFeatures,
   type FlowStep,
   type FundsFlowPlan,
+  type OpenPortfolioInitiatingOperation,
   type TrafficReport,
   type TxId,
   type TxPhase,
@@ -63,7 +68,11 @@ import { assert, Fail, q } from '@endo/errors';
 import { makeMarshal } from '@endo/marshal';
 import type { RegisterAccountMemo } from './noble-fwd-calc.js';
 import type { AxelarId, GmpAddresses } from './portfolio.contract.ts';
-import type { AccountInfoFor, PortfolioKit } from './portfolio.exo.ts';
+import type {
+  AccountInfo,
+  AccountInfoFor,
+  PortfolioKit,
+} from './portfolio.exo.ts';
 import {
   AaveProtocol,
   BeefyProtocol,
@@ -75,6 +84,7 @@ import {
   provideEVMAccount,
   sendGMPContractCall,
   sendPermit2GMP,
+  swapRewardToStable,
   type EVMContext,
   type GMPAccountStatus,
 } from './pos-evm.flows.ts';
@@ -120,6 +130,7 @@ const SETUP_STEP = 0;
 export type PortfolioInstanceContext = {
   axelarIds: AxelarId;
   contracts: EVMContractAddressesMap;
+  chainMetadata: ChainTokenMetadata;
   walletBytecode: `0x${string}`;
   gmpAddresses: GmpAddresses;
   usdc: { brand: Brand<'nat'>; denom: Denom };
@@ -139,17 +150,17 @@ type PortfolioBootstrapContext = PortfolioInstanceContext & {
   makePortfolioKit: () => GuestInterface<PortfolioKit>;
 };
 
+type PortfolioStartedFlow = ReturnType<
+  GuestInterface<PortfolioKit>['manager']['startFlow']
+>;
+
 type EVMAccounts = Partial<Record<AxelarChain, GMPAccountStatus>>;
 type AccountsByChain = {
   agoric: AccountInfoFor['agoric'];
   noble?: AccountInfoFor['noble'];
 } & EVMAccounts;
 
-type AssetMovement = {
-  how: string;
-  amount: Amount<'nat'>;
-  src: AssetPlaceRef;
-  dest: AssetPlaceRef;
+type AssetMovement = FlowStep & {
   apply: (
     accounts: AccountsByChain,
     tracer: TraceLogger,
@@ -195,7 +206,12 @@ export type ProtocolDetail<
     ctx: CTX,
     amount: NatAmount,
     dest: AccountInfoFor[C],
-    claim?: boolean,
+    ...optsArgs: [OrchestrationOptions?]
+  ) => Promise<void>;
+  claimRewards?: (
+    ctx: CTX,
+    dest: AccountInfoFor[C],
+    params: ClaimRewardsParams,
     ...optsArgs: [OrchestrationOptions?]
   ) => Promise<void>;
 };
@@ -264,7 +280,13 @@ const makeFlowStepPowers = (
   updateTxMeta: (txId: TxId, txMeta: PendingTxMeta) =>
     resolverClient.updateTxMeta(txId, txMeta),
   updatePhase: (txIds: TxId[]) => {
-    phasesForStep[step - 1].set(phase, txIds);
+    // `phasesForStep` is indexed by plan-step (step 1 maps to index 0). Account
+    // setup runs at `SETUP_STEP` (0), which has no plan-step phase slot, so
+    // record phase transitions only for numbered plan steps.
+    const stepIndex = step - 1;
+    if (stepIndex >= 0 && stepIndex < phasesForStep.length) {
+      phasesForStep[stepIndex].set(phase, txIds);
+    }
     if (!assetMoves) {
       // XXX what can we publish before AssetMovements are initialized?
       return;
@@ -399,7 +421,7 @@ const trackFlow = async (
   traceFlow: TraceLogger,
   accounts: AccountsByChain,
   order: Job['order'],
-  detail: FlowDetail,
+  detail?: object, // formerly FlowDetail
   progressPowers?: {
     resolverClient: GuestInterface<ResolverKit['client']>;
     phasesForStep: Map<TxPhase, TxId[]>[];
@@ -491,6 +513,43 @@ const trackFlow = async (
   reporter.publishFlowStatus(flowId, { state: 'done', ...detail });
 };
 
+const makeAgoricAccount = async (
+  orch: Orchestrator,
+  tap: GuestInterface<PortfolioKit>['tap'],
+  trace: TraceLogger,
+  ...optsArgs: [OrchestrationOptions?]
+): Promise<AccountInfoFor['agoric']> => {
+  const agoricChain = await orch.getChain('agoric');
+  trace('makeAgoricAccount()');
+  const lca = await agoricChain.makeAccount(...optsArgs);
+  const lcaIn = await agoricChain.makeAccount(...optsArgs);
+  const reg = await lca.monitorTransfers(tap);
+  trace('Monitoring transfers for', lca.getAddress().value);
+  return {
+    namespace: 'cosmos',
+    chainName: 'agoric',
+    lca,
+    lcaIn,
+    reg,
+  };
+};
+
+const makeNobleAccount = async (
+  orch: Orchestrator,
+  trace: TraceLogger,
+  ...optsArgs: [OrchestrationOptions?]
+): Promise<AccountInfoFor['noble']> => {
+  const nobleChain = await orch.getChain('noble');
+  trace('makeNobleAccount()');
+  const ica: NobleAccount = await nobleChain.makeAccount(...optsArgs);
+  trace('result:', coerceAccountId(ica.getAddress()));
+  return {
+    namespace: 'cosmos',
+    chainName: 'noble',
+    ica,
+  };
+};
+
 export const provideCosmosAccount = async <C extends 'agoric' | 'noble'>(
   orch: Orchestrator,
   chainName: C,
@@ -507,45 +566,26 @@ export const provideCosmosAccount = async <C extends 'agoric' | 'noble'>(
 
   // We have the map entry reserved - use critical section pattern
   try {
+    let info: AccountInfo;
     switch (chainName) {
-      case 'noble': {
-        const nobleChain = await orch.getChain('noble');
-        traceChain('makeAccount()');
-        const ica: NobleAccount = await nobleChain.makeAccount(...optsArgs);
-        traceChain('result:', coerceAccountId(ica.getAddress()));
-        const info: AccountInfoFor['noble'] = {
-          namespace: 'cosmos',
-          chainName: 'noble' as const,
-          ica,
-        };
-        kit.manager.resolveAccount(info);
-        return info as AccountInfoFor[C];
-      }
-      case 'agoric': {
-        const agoricChain = await orch.getChain('agoric');
-        const lca = await agoricChain.makeAccount(...optsArgs);
-        const lcaIn = await agoricChain.makeAccount(...optsArgs);
-        const reg = await lca.monitorTransfers(kit.tap);
-        traceChain('Monitoring transfers for', lca.getAddress().value);
-        const info: AccountInfoFor['agoric'] = {
-          namespace: 'cosmos',
-          chainName,
-          lca,
-          lcaIn,
-          reg,
-        };
-        kit.manager.resolveAccount(info);
-        return info as AccountInfoFor[C];
-      }
+      case 'agoric':
+        info = await makeAgoricAccount(orch, kit.tap, traceChain, ...optsArgs);
+        break;
+      case 'noble':
+        info = await makeNobleAccount(orch, traceChain, ...optsArgs);
+        break;
       default:
         throw Error('unreachable');
     }
+    kit.manager.resolveAccount(info);
+    return info as AccountInfoFor[C];
   } catch (reason) {
     traceChain('failed to make', reason);
     kit.manager.releaseAccount(chainName, reason);
     throw reason;
   }
 };
+harden(provideCosmosAccount);
 
 /**
  * Send minimal BLD amount to LCA for registering the forwarding account
@@ -570,7 +610,112 @@ const registerNobleForwardingAccount = async (
   trace('NFA registration transfer sent');
 };
 
+/**
+ * Provision the Noble account a flow needs: create the Noble Interchain Account
+ * (ICA) and register its Noble Forwarding Account (NFA), as one lazy operation
+ * guarded by the per-chain reservation protocol.
+ *
+ * Two concurrent callers within one portfolio produce exactly one provisioning
+ * attempt: the second caller receives the first caller's pending vow. The ICA
+ * creation and the NFA registration transfer both complete before the
+ * reservation resolves, so a caller that observes success sees both in place.
+ * A failure of either sub-step releases the reservation, so a later retry
+ * re-attempts the whole sequence.
+ *
+ * @param orch
+ * @param ctx - supplies the contract's fee account and the Noble transfer channel
+ * @param kit
+ * @param trace
+ * @param optsArgs - forwarded to both the Interchain Account creation and the registration transfer
+ * @returns the Noble account info once the ICA exists and the NFA is registered
+ */
+export const provideNobleAccount = async (
+  orch: Orchestrator,
+  ctx: Pick<PortfolioInstanceContext, 'contractAccount' | 'transferChannels'>,
+  kit: GuestInterface<PortfolioKit>,
+  trace: TraceLogger,
+  ...optsArgs: [OrchestrationOptions?]
+): Promise<AccountInfoFor['noble']> => {
+  await null;
+  const traceChain = trace.sub('noble');
+  const reservation = kit.manager.reserveAccountState('noble');
+  if (reservation.state === 'pending' || reservation.state === 'ok') {
+    return reservation.ready as unknown as Promise<AccountInfoFor['noble']>;
+  }
+
+  // We hold the reservation - run the ICA + NFA critical section.
+  try {
+    let info = kit.manager.getNobleAccountUnderProvision();
+    if (!info) {
+      info = await makeNobleAccount(orch, traceChain, ...optsArgs);
+      kit.manager.initNobleAccountUnderProvision(info);
+    }
+    const sender = await ctx.contractAccount;
+    const { lca } = await provideCosmosAccount(orch, 'agoric', kit, trace);
+    const forwarding = {
+      channel: ctx.transferChannels.noble.counterPartyChannelId,
+      recipient: lca.getAddress().value,
+    };
+    await registerNobleForwardingAccount(
+      sender,
+      info.ica.getAddress(),
+      forwarding,
+      trace,
+      undefined,
+      ...optsArgs,
+    );
+    kit.manager.resolveAccount(info);
+    return info;
+  } catch (reason) {
+    traceChain('failed to make', reason);
+    kit.manager.releaseAccount('noble', reason);
+    throw reason;
+  }
+};
+harden(provideNobleAccount);
+
+/**
+ * Provision the accounts a portfolio needs at open time.
+ *
+ * The Agoric local account (LCA) is always created, since it is same-chain and
+ * other machinery depends on it existing early. The Noble ICA and NFA are
+ * created here only when `provisionNoble` is set; otherwise they are deferred
+ * to the first flow step that needs a Noble account.
+ *
+ * @param orch
+ * @param ctx
+ * @param kit
+ * @param trace
+ * @param provisionNoble - whether to create the Noble ICA and register the NFA now
+ * @param features
+ * @returns the LCA, and the Noble ICA when `provisionNoble` is set
+ */
 const setupPortfolioAccounts = async (
+  orch: Orchestrator,
+  ctx: Pick<PortfolioInstanceContext, 'contractAccount' | 'transferChannels'>,
+  kit: GuestInterface<PortfolioKit>,
+  trace: TraceLogger,
+  provisionNoble: boolean,
+  { useProgressTracker = false }: FlowFeatures = {},
+) => {
+  const { lca } = await provideCosmosAccount(orch, 'agoric', kit, trace);
+  if (!provisionNoble) {
+    return { lca };
+  }
+  const optsArgs = useProgressTracker
+    ? [{ progressTracker: lca.makeProgressTracker() }]
+    : [];
+  const { ica } = await provideNobleAccount(orch, ctx, kit, trace, ...optsArgs);
+  return { lca, ica };
+};
+
+/**
+ * Preserve the host-call sequence recorded by openPortfolio activations that
+ * predate flow configuration. Keep this implementation structurally aligned
+ * with the former eager setup rather than routing it through new provisioning
+ * helpers.
+ */
+const setupPortfolioAccountsLegacy = async (
   orch: Orchestrator,
   ctx: Pick<PortfolioInstanceContext, 'contractAccount' | 'transferChannels'>,
   kit: GuestInterface<PortfolioKit>,
@@ -593,10 +738,9 @@ const setupPortfolioAccounts = async (
     channel: ctx.transferChannels.noble.counterPartyChannelId,
     recipient: lca.getAddress().value,
   };
-  const dest = ica.getAddress();
   await registerNobleForwardingAccount(
     sender,
-    dest,
+    ica.getAddress(),
     forwarding,
     trace,
     undefined,
@@ -629,6 +773,7 @@ type Way =
   | { how: 'CCTPv2'; src: AxelarChain; dest: AxelarChain }
   | { how: 'withdrawToEVM'; dest: AxelarChain }
   | { how: 'CCTPtoUser'; dest: AxelarChain }
+  | { how: 'swap'; chain: AxelarChain }
   | {
       how: YieldProtocol;
       /** pool we're supplying */
@@ -642,33 +787,43 @@ type Way =
       poolKey: PoolKey;
       /** chain with account where assets will go */
       dest: SupportedChain;
-      claim?: boolean;
+    }
+  | {
+      how: YieldProtocol;
+      /** pool we're claiming rewards for */
+      poolKey: PoolKey;
+      /** chain with account that will receive the claimed rewards */
+      dest: SupportedChain;
+      /** External params required for claiming rewards */
+      claimRewards: ClaimRewardsParams;
     };
 
 // exported only for testing
 export const wayFromSrcToDest = (moveDesc: MovementDesc): Way => {
-  const { src } = moveDesc;
-  const { dest } = moveDesc;
+  const { src, dest } = moveDesc;
 
   const srcKind = getAssetPlaceRefKind(src);
   switch (srcKind) {
     case 'pos': {
-      const destName = getChainNameOfPlaceRef(dest);
-      if (!destName)
-        throw Fail`src pos must have account as dest ${q(moveDesc)}`;
+      const destChain =
+        getChainNameOfPlaceRef(dest) ||
+        Fail`src pos must have account as dest ${q(moveDesc)}`;
       const poolKey = src as PoolKey;
-      const { protocol } = PoolPlaces[poolKey];
+      const { protocol, chainName: srcChain } = PoolPlaces[poolKey];
+      destChain === srcChain ||
+        Fail`pool ${q(poolKey)} lives on ${q(srcChain)}, not ${q(destChain)}`;
       // TODO move this into metadata
       const feeRequired = ['Compound', 'Aave', 'Beefy', 'ERC4626'];
       moveDesc.fee ||
         !feeRequired.includes(protocol) ||
         Fail`missing fee ${q(moveDesc)}`;
-      // XXX check that destName is in protocol.chains
+
+      const { claimRewards } = moveDesc;
       return {
         how: protocol,
         poolKey,
-        dest: destName,
-        claim: moveDesc.claim,
+        dest: destChain,
+        ...(claimRewards && { claimRewards }),
       };
     }
 
@@ -684,80 +839,90 @@ export const wayFromSrcToDest = (moveDesc: MovementDesc): Way => {
         dest === '@agoric' || Fail`src +agoric must have dest @agoric`;
         return { how: 'send' };
       }
+
       const srcChain = getDepositChainOfPlaceRef(src);
       assert(srcChain);
-      const destName = getChainNameOfPlaceRef(dest);
-      srcChain === destName ||
+      const destChain = getChainNameOfPlaceRef(dest);
+      srcChain === destChain ||
         Fail`depositFromEVM src ${q(src)} must match dest chain ${q(dest)}`;
       return { how: 'depositFromEVM', src: srcChain };
     }
 
     case 'accountId': {
-      const srcName = getChainNameOfPlaceRef(src);
-      assert(srcName);
+      const srcChain = getChainNameOfPlaceRef(src);
+      assert(srcChain);
       const destKind = getAssetPlaceRefKind(dest);
       switch (destKind) {
         case 'seat':
           return { how: 'withdrawToSeat' }; // XXX check that src is agoric
+
         case 'withdrawAddr': {
           const destChain = getWithdrawChainOfPlaceRef(dest);
           assert(destChain);
+
           // Same-chain EVM transfer: @Arbitrum -> -Arbitrum
-          if (srcName === destChain) {
+          if (srcChain === destChain) {
             return { how: 'withdrawToEVM', dest: destChain };
           }
+
           // Cross-chain from noble: @noble -> -Arbitrum (CCTP to user's address)
-          srcName === 'noble' ||
+          srcChain === 'noble' ||
             Fail`src for withdraw to ${q(destChain)} must be same chain or noble`;
           return { how: 'CCTPtoUser', dest: destChain };
         }
+
         case 'accountId': {
-          const destName = getChainNameOfPlaceRef(dest);
-          assert(destName);
+          const destChain = getChainNameOfPlaceRef(dest);
+          assert(destChain);
 
           // Check if planner explicitly requested CCTPv2 (EVM-to-EVM direct)
           // Otherwise, fall through to existing v1 routing which may be cheaper
-          const srcIsEVM = keys(AxelarChain).includes(srcName);
-          const destIsEVM = keys(AxelarChain).includes(destName);
+          const srcIsEVM = keys(AxelarChain).includes(srcChain);
+          const destIsEVM = keys(AxelarChain).includes(destChain);
+
+          // In-place reward-token -> stable-token swap (e.g. @Arbitrum -> @Arbitrum)
+          if (srcIsEVM && srcChain === destChain && moveDesc.swap) {
+            return { how: 'swap', chain: srcChain as AxelarChain };
+          }
+
           // TODO HACK don't use magic number 2 for CCTPv2 signal
-          if (
-            srcIsEVM &&
-            destIsEVM &&
-            moveDesc.detail?.cctpVersion === 2n // CCTPv2 explicitly requested
-          ) {
+          const { cctpVersion } = moveDesc.detail ?? {};
+          if (srcIsEVM && destIsEVM && cctpVersion === 2n) {
             return {
               how: 'CCTPv2',
-              src: srcName as AxelarChain,
-              dest: destName as AxelarChain,
+              src: srcChain as AxelarChain,
+              dest: destChain as AxelarChain,
             };
           }
 
           if (destIsEVM) {
-            srcName === 'noble' || Fail`src for ${q(destName)} must be noble`;
-            return { how: 'CCTP', dest: destName as AxelarChain };
+            srcChain === 'noble' || Fail`src for ${q(destChain)} must be noble`;
+            return { how: 'CCTP', dest: destChain as AxelarChain };
           }
           if (srcIsEVM) {
-            destName === 'agoric' ||
-              Fail`dest for ${q(srcName)} must be agoric`;
-            return { how: 'CCTP', src: srcName as AxelarChain };
+            destChain === 'agoric' ||
+              Fail`dest for ${q(srcChain)} must be agoric`;
+            return { how: 'CCTP', src: srcChain as AxelarChain };
           }
-          if (srcName === 'agoric' && destName === 'noble') {
-            return { how: 'IBC', src: srcName, dest: destName };
-          } else if (srcName === 'noble' && destName === 'agoric') {
-            return { how: 'IBC', src: srcName, dest: destName };
-          } else {
-            throw Fail`no route between chains: ${q(moveDesc)}`;
+          if (srcChain === 'agoric' && destChain === 'noble') {
+            return { how: 'IBC', src: srcChain, dest: destChain };
+          } else if (srcChain === 'noble' && destChain === 'agoric') {
+            return { how: 'IBC', src: srcChain, dest: destChain };
           }
+          throw Fail`no route between chains: ${q(moveDesc)}`;
         }
+
         case 'pos': {
           const poolKey = dest as PoolKey;
           const { protocol } = PoolPlaces[poolKey];
-          return { how: protocol, poolKey, src: srcName };
+          return { how: protocol, poolKey, src: srcChain };
         }
+
         default:
           throw Fail`unreachable:${destKind} ${dest}`;
       }
     }
+
     default:
       throw Fail`unreachable: ${srcKind} ${src}`;
   }
@@ -771,7 +936,7 @@ const stepFlow = async (
   kit: GuestInterface<PortfolioKit>,
   traceP: TraceLogger,
   flowId: number,
-  flowDetail: FlowDetail,
+  flowDetail?: object, // formerly FlowDetail
   config?: FlowConfig,
   options?: Pick<ExecutePlanOptions, 'queuedSteps' | 'evmDepositDetail'>,
 ) => {
@@ -827,10 +992,12 @@ const stepFlow = async (
     ]);
     const { denom } = ctx.gmpFeeInfo;
     const fee = { denom, value: move.fee ? move.fee.value : 0n };
-    const { axelarIds, gmpAddresses } = ctx;
+    const { axelarIds, gmpAddresses, contracts, chainMetadata } = ctx;
 
     const evmCtx: EVMContext = harden({
-      addresses: ctx.contracts[chain],
+      addresses: contracts[chain],
+      contracts,
+      chainMetadata,
       lca,
       gmpFee: fee,
       gmpChain: axelar,
@@ -870,21 +1037,25 @@ const stepFlow = async (
       Aave: AaveProtocol,
       Beefy: BeefyProtocol,
       ERC4626: ERC4626Protocol,
-    }[way.how];
+    }[way.how] as ProtocolDetail<P, AxelarChain, EVMContext>;
 
     const { amount } = move;
     const phases =
-      features?.useProgressTracker && ({} as Record<TxPhase, TxId>);
+      features?.useProgressTracker && ({} as Record<TxPhase, TxId[]>);
+    const { how, poolKey } = way;
+    // XXX type-fest: const { claimRewards } = way as AllUnionFields<Way>;
+    type ClaimRewardsWay = Extract<Way, { claimRewards: any }>;
+    const { claimRewards } = way as Partial<ClaimRewardsWay>;
     return harden({
       how: way.how,
       amount,
       src: move.src,
       dest: move.dest,
-      ...(phases ? { phases } : {}),
+      ...(phases && { phases }),
+      ...(claimRewards && { claimRewards }),
       apply: async ({ [evmChain]: gInfo, agoric }, _traceStep, opts) => {
         assert(gInfo, evmChain);
         const accountId: AccountId = `${gInfo.chainId}:${gInfo.remoteAddress}`;
-        const { poolKey, how } = way;
         const pos = kit.manager.providePosition(poolKey, how, accountId);
         const { lca } = agoric;
         const evmCtx = await makeEVMPoolCtx(
@@ -900,8 +1071,14 @@ const stepFlow = async (
         if ('src' in way) {
           await pImpl.supply(evmCtx, amount, gInfo, opts);
           return harden({ destPos: pos });
+        } else if (claimRewards) {
+          pImpl.claimRewards || Fail`${q(how)} does not support claimRewards`;
+          await pImpl.claimRewards!(evmCtx, gInfo, claimRewards, opts);
+          // Rewards land in the user's remote address as separate tokens;
+          // the pool position is unchanged.
+          return harden({});
         } else {
-          await pImpl.withdraw(evmCtx, amount, gInfo, way.claim, opts);
+          await pImpl.withdraw(evmCtx, amount, gInfo, opts);
           return harden({ srcPos: pos });
         }
       },
@@ -917,6 +1094,11 @@ const stepFlow = async (
   moves.length > 0 || Fail`moves list must not be empty`;
 
   for (const [i, move] of moves.entries()) {
+    const isClaimRewards =
+      getAssetPlaceRefKind(move.src) === 'pos' && !!move.claimRewards;
+    move.amount.value > 0n ||
+      isClaimRewards ||
+      Fail`movement amount must be positive in ${q(move)}`;
     const queuedStep = getQueuedStep(move);
     if (queuedStep) {
       const maybeChain =
@@ -1064,11 +1246,12 @@ const stepFlow = async (
             _tracer,
             ...optsArgs
           ) => {
-            // If an EVM account is in a move, it's available
-            // in the accounts arg, along with noble.
-            assert(gInfo && noble, evmChain);
+            // Every CCTP move needs the EVM account. Only outbound CCTP uses
+            // the Noble ICA; inbound CCTP sends from the EVM wallet to Agoric.
+            assert(gInfo, evmChain);
             await null;
             if (outbound) {
+              assert(noble, 'noble');
               await CCTP.apply(ctx, amount, noble, gInfo, ...optsArgs);
               return {};
             }
@@ -1122,12 +1305,45 @@ const stepFlow = async (
         break;
       }
 
+      case 'swap': {
+        const { chain } = way;
+        features?.experimentalSwap || Fail`swap not supported: ${q(move)}`;
+        todo.push({
+          how: 'swap',
+          amount,
+          src: move.src,
+          dest: move.dest,
+          ...(move.swap ? { swap: move.swap } : {}),
+          apply: async ({ [chain]: gInfo, agoric }, _tracer, ...optsArgs) => {
+            assert(gInfo && agoric, chain);
+            await gInfo.ready;
+            const evmCtx = await makeEVMCtx(
+              chain,
+              move,
+              agoric.lca,
+              ctx.transferChannels.noble.counterPartyChannelId,
+            );
+            await swapRewardToStable(
+              evmCtx,
+              gInfo,
+              amount,
+              move.swap,
+              ...optsArgs,
+            );
+            return {};
+          },
+        });
+
+        break;
+      }
+
       case 'USDN': {
         const vault =
           way.poolKey === 'USDNVault' ? VaultType.STAKED : undefined;
         const ctxU = { usdnOut: move?.detail?.usdnOut, vault };
 
         const isSupply = 'src' in way;
+        const isClaim = 'claimRewards' in way && way.claimRewards;
 
         todo.push({
           how: way.how,
@@ -1139,17 +1355,14 @@ const stepFlow = async (
             await null;
             const acctId = coerceAccountId(noble.ica.getAddress());
             const pos = kit.manager.providePosition('USDN', 'USDN', acctId);
+            if (isClaim) {
+              throw new Error('claiming USDN is not supported');
+            }
             if (isSupply) {
               await protocolUSDN.supply(ctxU, amount, noble, ...optsArgs);
               return harden({ destPos: pos });
             } else {
-              await protocolUSDN.withdraw(
-                ctxU,
-                amount,
-                noble,
-                way.claim,
-                ...optsArgs,
-              );
+              await protocolUSDN.withdraw(ctxU, amount, noble, ...optsArgs);
               return harden({ srcPos: pos });
             }
           },
@@ -1333,14 +1546,13 @@ const stepFlow = async (
     }
   }
 
-  const acctsDone = keys(kit.reader.accountIdByChain());
+  const acctsDone = new Set(keys(kit.reader.accountIdByChain()));
   const acctsToDo = [
     ...new Set(
-      (
-        moves
-          .map(({ dest }) => getChainNameOfPlaceRef(dest))
-          .filter(Boolean) as string[]
-      ).filter(ch => !acctsDone.includes(ch)),
+      partialMap(moves, ({ dest }) => {
+        const chainName = getChainNameOfPlaceRef(dest);
+        return chainName && !acctsDone.has(chainName) ? chainName : undefined;
+      }),
     ),
   ];
 
@@ -1408,53 +1620,51 @@ const stepFlow = async (
     const evmChains = keys(AxelarChain) as unknown[];
 
     const seen = new Set<AxelarChain>();
-    const chainToAcctStatusP: [AxelarChain, Promise<GMPAccountStatus>][] =
-      moves.flatMap((move, moveIndex) =>
-        [move.src, move.dest].flatMap((ref, isDest) => {
-          const maybeChain = getChainNameOfPlaceRef(ref);
-          if (!evmChains.includes(maybeChain)) return [];
-          const chain = maybeChain as AxelarChain;
-          if (seen.has(chain)) return [];
-          seen.add(chain);
+    const chainToAcctStatusP: [AxelarChain, Promise<GMPAccountStatus>][] = [];
+    for (const [moveIndex, move] of moves.entries()) {
+      const step = moveIndex + 1;
+      const phased = { makeSrcAccount: move.src, makeDestAccount: move.dest };
+      for (const [phase, ref] of typedEntries(phased)) {
+        const maybeChain = getChainNameOfPlaceRef(ref);
+        if (!evmChains.includes(maybeChain)) continue;
+        const chain = maybeChain as AxelarChain;
+        if (seen.has(chain)) continue;
+        seen.add(chain);
 
-          const gmp = {
-            ...gmpCommon,
-            fee: move.fee?.value || 0n,
-          };
+        const gmp = {
+          ...gmpCommon,
+          fee: move.fee?.value || 0n,
+        };
 
-          const progressTracker = features?.useProgressTracker
-            ? agoric.lca.makeProgressTracker()
-            : undefined;
-          const acctP = forChain(chain, async () => {
-            await null;
-            const optsArgs = progressTracker ? [{ progressTracker }] : [];
-            void publishProvideAccountProgress(
-              progressTracker,
-              moveIndex + 1,
-              isDest ? 'makeDestAccount' : 'makeSrcAccount',
-            );
-            const acctInfo = await provideEVMAccount(
-              chain,
-              infoFor[chain],
-              gmp,
-              agoric.lca,
-              ctx,
-              kit,
-              { orchOpts: optsArgs[0] },
-            );
+        const progressTracker = features?.useProgressTracker
+          ? agoric.lca.makeProgressTracker()
+          : undefined;
+        const acctP = forChain(chain, async () => {
+          await null;
+          const optsArgs = progressTracker ? [{ progressTracker }] : [];
+          void publishProvideAccountProgress(progressTracker, step, phase);
+          const acctInfo = await provideEVMAccount(
+            chain,
+            infoFor[chain],
+            gmp,
+            agoric.lca,
+            ctx,
+            kit,
+            { orchOpts: optsArgs[0] },
+          );
 
-            // Finalize only after the account has settled.
-            progressTracker &&
-              acctInfo.ready
-                .finally(() => progressTracker.finish())
-                .catch(() => {});
+          // Finalize only after the account has settled.
+          progressTracker &&
+            acctInfo.ready
+              .finally(() => progressTracker.finish())
+              .catch(() => {});
 
-            return acctInfo;
-          });
+          return acctInfo;
+        });
 
-          return [asEntry(chain, acctP)];
-        }),
-      );
+        chainToAcctStatusP.push(asEntry(chain, acctP));
+      }
+    }
     const chainToAcctStatus = await Promise.all(
       chainToAcctStatusP.map(async ([chain, acctP]) => {
         const acct = await acctP;
@@ -1465,8 +1675,13 @@ const stepFlow = async (
   })();
 
   traceFlow('EVM accounts pre-computed', keys(evmAcctInfo));
-  const nobleMentioned = moves.some(m => [m.src, m.dest].includes('@noble'));
-  const nobleInfo = await (nobleMentioned || keys(evmAcctInfo).length > 0
+  const nobleNeeded =
+    moves.some(m => [m.src, m.dest].includes('@noble')) ||
+    // V1 EVM-to-Agoric CCTP mints to the portfolio's Noble forwarding address,
+    // so the NFA must be registered even though Noble is not a plan endpoint.
+    // Revisit if a future CCTP version transfers directly to Agoric.
+    todo.some(({ how, dest }) => how === CCTP.how && dest === '@agoric');
+  const nobleInfo = await (nobleNeeded
     ? forChain('noble', async () => {
         await null;
         const progressTracker = features?.useProgressTracker
@@ -1479,9 +1694,9 @@ const stepFlow = async (
             SETUP_STEP,
             'makeDestAccount',
           );
-          const result = await provideCosmosAccount(
+          const result = await provideNobleAccount(
             orch,
-            'noble',
+            ctx,
             kit,
             traceFlow,
             ...optsArgs,
@@ -1541,9 +1756,7 @@ export const rebalance = (async (
   seat: ZCFSeat,
   offerArgs: OfferArgsFor['rebalance'],
   kit: GuestInterface<PortfolioKit>,
-  startedFlow?: ReturnType<
-    GuestInterface<PortfolioKit>['manager']['startFlow']
-  >,
+  startedFlow?: PortfolioStartedFlow,
   config?: FlowConfig,
 ) => {
   const id = kit.reader.getPortfolioId();
@@ -1713,14 +1926,27 @@ export const openPortfolio = (async (
   seat: ZCFSeat,
   offerArgs: OfferArgsFor['openPortfolio'],
   madeKit?: GuestInterface<PortfolioKit>,
-  config?: FlowConfig,
+  openConfig?: FlowConfig & {
+    /**
+     * A config flag for new invocations of `openPortfolio` to call `startFlow`
+     * and provide `executePlan` with a `startedFlow`.
+     */
+    explicitStartFlow?: boolean;
+  },
   evmDepositDetails?: {
     fromChain: AxelarChain;
     amount: NatAmount;
     permitDetails: PermitDetails;
   },
 ) => {
+  const { explicitStartFlow, ...flowConfig } = openConfig ?? {};
+  const config = openConfig !== undefined ? flowConfig : undefined;
   const features = config?.features;
+  // The contract wrapper omits openConfig when replaying activations created
+  // before flow configuration was introduced. Keep their eager provisioning
+  // sequence intact; only newly-created EVM opens defer Noble provisioning.
+  const needsNobleNow =
+    evmDepositDetails === undefined || openConfig === undefined;
   await null; // see https://github.com/Agoric/agoric-sdk/wiki/No-Nested-Await
   const trace = makeTracer('openPortfolio');
   try {
@@ -1730,11 +1956,43 @@ export const openPortfolio = (async (
     const id = kit.reader.getPortfolioId();
     const traceP = trace.sub(`portfolio${id}`);
     traceP('portfolio opened');
+    let initiatingOperation: OpenPortfolioInitiatingOperation | undefined;
+    if (offerArgs.targetAllocation && !offerArgs.flow) {
+      const { targetAllocation } = offerArgs;
+      const policyVersion = kit.manager.setTargetAllocation(targetAllocation);
+      // `policyVersion` replays as the historically-logged return value of
+      // this host call; for flows already in flight when `setTargetAllocation`
+      // was changed to return it, that's `undefined` (pre-upgrade behavior).
+      // Omit `initiatingOperation` rather than publish a broken result.
+      if (policyVersion != null) {
+        initiatingOperation = {
+          type: 'openPortfolio',
+          targetAllocation,
+          status: 'ok',
+          result: { policyVersion },
+        };
+      }
+    }
 
+    // A Cosmos-wallet open provisions the Noble ICA and registers the NFA here.
+    // A new ETH-wallet open defers both to the first flow step that needs a
+    // Noble account, where a provisioning failure is handled as an ordinary
+    // flow-step failure. Replaying legacy opens retain their eager host-call
+    // sequence because openConfig is omitted by the contract wrapper.
     // TODO provide a way to recover if any of these provisionings fail
     // SEE https://github.com/Agoric/agoric-private/issues/488
-    // Register Noble Forwarding Account (NFA) for CCTP transfers
-    await setupPortfolioAccounts(orch, ctxI, kit, traceP, features);
+    if (openConfig === undefined) {
+      await setupPortfolioAccountsLegacy(orch, ctxI, kit, traceP, features);
+    } else {
+      await setupPortfolioAccounts(
+        orch,
+        ctxI,
+        kit,
+        traceP,
+        needsNobleNow,
+        features,
+      );
+    }
 
     const { give } = seat.getProposal() as ProposalType['openPortfolio'];
     try {
@@ -1742,29 +2000,49 @@ export const openPortfolio = (async (
         // XXX only for testing recovery?
         await rebalance(orch, ctxI, seat, offerArgs, kit, undefined, config);
       } else if (offerArgs.targetAllocation) {
-        kit.manager.setTargetAllocation(offerArgs.targetAllocation);
         let depositFlowDetail: FlowDetail | undefined;
         let depositOptions: ExecutePlanOptions | undefined;
 
         if (evmDepositDetails) {
           const { fromChain, amount, permitDetails } = evmDepositDetails;
-          depositFlowDetail = { type: 'deposit', amount, fromChain };
+          depositFlowDetail = {
+            type: 'deposit',
+            amount,
+            fromChain,
+            ...(initiatingOperation && { initiatingOperation }),
+          };
           depositOptions = {
             evmDepositDetail: { ...permitDetails, fromChain },
           };
         } else if (give.Deposit) {
-          depositFlowDetail = { type: 'deposit', amount: give.Deposit };
+          depositFlowDetail = {
+            type: 'deposit',
+            amount: give.Deposit,
+            ...(initiatingOperation && { initiatingOperation }),
+          };
         }
 
         if (depositFlowDetail) {
+          // Historical openPortfolio flows would rely on the backwards compatibility of
+          // `executePlan` to call `startFlow`. For new invocations (`explicitStartFlow`
+          // set to `true`), we instead call `startFlow` here.
+          // This approach is needed to maintain replay compatibility of historical invocations.
+          const flowArgs: [
+            FlowDetail | undefined,
+            PortfolioStartedFlow | undefined,
+          ] = explicitStartFlow
+            ? [
+                undefined,
+                kit.manager.startFlow(depositFlowDetail, offerArgs.flow),
+              ]
+            : [depositFlowDetail, undefined];
           await executePlan(
             orch,
             ctxI,
             seat,
             offerArgs,
             kit,
-            depositFlowDetail,
-            undefined,
+            ...flowArgs,
             config,
             depositOptions,
           );
@@ -1897,19 +2175,20 @@ export const executePlan = (async (
   seat: ZCFSeat,
   offerArgs: { flow?: MovementDesc[] },
   pKit: GuestInterface<PortfolioKit>,
-  flowDetail: FlowDetail,
-  startedFlow?: ReturnType<
-    GuestInterface<PortfolioKit>['manager']['startFlow']
-  >,
+  flowDetail?: FlowDetail,
+  startedFlow?: PortfolioStartedFlow,
   config?: FlowConfig,
   options?: ExecutePlanOptions,
 ): Promise<`flow${number}`> => {
   const pId = pKit.reader.getPortfolioId();
-  const traceP = makeTracer(flowDetail.type).sub(`portfolio${pId}`);
+  const traceP = makeTracer(`portfolio${pId}`);
 
   // XXX for backwards compatibility, startedFlow may be undefined
   const { stepsP, flowId } =
-    startedFlow ?? pKit.manager.startFlow(flowDetail, offerArgs.flow);
+    startedFlow ??
+    (flowDetail
+      ? pKit.manager.startFlow(flowDetail, offerArgs.flow)
+      : Fail`executePlan requires either startedFlow or flowDetail`);
   const traceFlow = traceP.sub(`flow${flowId}`);
   if (!offerArgs.flow) traceFlow('waiting for steps from planner');
   await null;

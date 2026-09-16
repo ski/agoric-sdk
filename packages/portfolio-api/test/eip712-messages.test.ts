@@ -1,7 +1,11 @@
-import test from 'ava';
+import '@endo/init/debug.js';
+
+import test, { type ExecutionContext } from 'ava';
+import { hashTypedData } from '@agoric/orchestration/src/stubs/viem-typedData.ts';
 
 import {
   getYmaxStandaloneOperationData,
+  getYmaxOperationTypes,
   getYmaxWitness,
   validateYmaxDomain,
   validateYmaxOperationTypeName,
@@ -11,10 +15,112 @@ import {
   type YmaxOperationType,
 } from '../src/evm-wallet/eip712-messages.ts';
 
+test('PortfolioPermissions EIP-712 fields are exact and ordered', t => {
+  t.deepEqual(getYmaxOperationTypes('Grant').PortfolioPermissions, [
+    { name: 'allocation', type: 'bool', optional: true },
+    { name: 'maxWeightBps', type: 'uint256', optional: true },
+    { name: 'minVaultTvlUsd', type: 'uint256', optional: true },
+    { name: 'maxVaultShareBps', type: 'uint256', optional: true },
+  ]);
+});
+
+test('ChangePermissions and Revoke use exact standalone fields', t => {
+  const changed = getYmaxStandaloneOperationData(
+    {
+      agentId: 2n,
+      permissions: {
+        allocation: true,
+        maxWeightBps: 1_500n,
+        minVaultTvlUsd: 10_000_000n,
+        maxVaultShareBps: 1_000n,
+      },
+      portfolio: 7n,
+      nonce: 3n,
+      deadline: 4n,
+    },
+    'ChangePermissions',
+    42161n,
+    MOCK_CONTRACT_ADDRESS,
+  );
+  t.deepEqual(changed.types.ChangePermissions, [
+    { name: 'agentId', type: 'uint256' },
+    { name: 'permissions', type: 'PortfolioPermissions' },
+    { name: 'portfolio', type: 'uint256' },
+    { name: 'nonce', type: 'uint256' },
+    { name: 'deadline', type: 'uint256' },
+  ]);
+  const revoked = getYmaxStandaloneOperationData(
+    { agentId: 2n, portfolio: 7n, nonce: 3n, deadline: 4n },
+    'Revoke',
+    42161n,
+    MOCK_CONTRACT_ADDRESS,
+  );
+  t.deepEqual(revoked.types.Revoke, [
+    { name: 'agentId', type: 'uint256' },
+    { name: 'portfolio', type: 'uint256' },
+    { name: 'nonce', type: 'uint256' },
+    { name: 'deadline', type: 'uint256' },
+  ]);
+});
+
+test('signed permission hashes distinguish omission, zero, and changed limits', t => {
+  const makeGrant = (permissions: {
+    allocation?: boolean;
+    maxWeightBps?: bigint;
+  }) =>
+    getYmaxStandaloneOperationData(
+      {
+        accountHolder: 'agoric1agent',
+        permissions,
+        portfolio: 7n,
+        nonce: 3n,
+        deadline: 4n,
+      },
+      'Grant',
+      42161n,
+      MOCK_CONTRACT_ADDRESS,
+    );
+  const absent = makeGrant({ allocation: true });
+  const zero = makeGrant({
+    allocation: true,
+    maxWeightBps: 0n,
+  });
+  const changed = makeGrant({
+    allocation: true,
+    maxWeightBps: 1_500n,
+  });
+
+  // viem's hash type does not understand the repo-local `optional` marker;
+  // getYmaxStandaloneOperationData has already normalized it away at runtime.
+  t.not(hashTypedData(absent as any), hashTypedData(zero as any));
+  t.not(hashTypedData(zero as any), hashTypedData(changed as any));
+  t.false('maxWeightBps' in absent.message.permissions);
+  t.is(zero.message.permissions.maxWeightBps, 0n);
+});
+
 const MOCK_CONTRACT_ADDRESS =
   '0x1234567890123456789012345678901234567890' as const;
 const MOCK_TOKEN_ADDRESS =
   '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd' as const;
+
+type DomainThrowCase = {
+  title: string;
+  domain: Parameters<typeof validateYmaxDomain>[0];
+  message: RegExp;
+  validAddresses?: Record<string, `0x${string}`>;
+};
+
+const throwsYmaxDomainMacro = (
+  t: ExecutionContext,
+  { domain, message, validAddresses }: DomainThrowCase,
+) => {
+  t.throws(() => validateYmaxDomain(domain, validAddresses), {
+    message,
+  });
+};
+
+throwsYmaxDomainMacro.title = (_providedTitle, { title }: DomainThrowCase) =>
+  `validateYmaxDomain throws for ${title}`;
 
 test('getYmaxStandaloneOperationData for OpenPortfolio', t => {
   const allocations: TargetAllocation[] = [
@@ -173,6 +279,73 @@ test('getYmaxStandaloneOperationData for SetTargetAllocation', t => {
   ]);
 });
 
+test('getYmaxStandaloneOperationData for SetAutoFeatures with only claimRewards set, drops unused optional rebalance', t => {
+  const data = {
+    features: { claimRewards: true },
+    portfolio: 0n,
+    nonce: 1n,
+    deadline: 1700000000n,
+  };
+
+  const result = getYmaxStandaloneOperationData(
+    data,
+    'SetAutoFeatures',
+    42161n,
+    MOCK_CONTRACT_ADDRESS,
+  );
+
+  t.is(result.primaryType, 'SetAutoFeatures');
+  t.deepEqual(result.message, data);
+  t.deepEqual(result.types.PortfolioAutoFeatures, [
+    { name: 'claimRewards', type: 'bool' },
+  ]);
+});
+
+test('getYmaxStandaloneOperationData for SetAutoFeatures with only rebalance set, drops unused optional claimRewards', t => {
+  const data = {
+    features: { rebalance: false },
+    portfolio: 0n,
+    nonce: 1n,
+    deadline: 1700000000n,
+  };
+
+  const result = getYmaxStandaloneOperationData(
+    data,
+    'SetAutoFeatures',
+    42161n,
+    MOCK_CONTRACT_ADDRESS,
+  );
+
+  t.is(result.primaryType, 'SetAutoFeatures');
+  t.deepEqual(result.message, data);
+  t.deepEqual(result.types.PortfolioAutoFeatures, [
+    { name: 'rebalance', type: 'bool' },
+  ]);
+});
+
+test('getYmaxStandaloneOperationData for SetAutoFeatures with both features set', t => {
+  const data = {
+    features: { rebalance: true, claimRewards: false },
+    portfolio: 0n,
+    nonce: 1n,
+    deadline: 1700000000n,
+  };
+
+  const result = getYmaxStandaloneOperationData(
+    data,
+    'SetAutoFeatures',
+    42161n,
+    MOCK_CONTRACT_ADDRESS,
+  );
+
+  t.is(result.primaryType, 'SetAutoFeatures');
+  t.deepEqual(result.message, data);
+  t.deepEqual(result.types.PortfolioAutoFeatures, [
+    { name: 'rebalance', type: 'bool' },
+    { name: 'claimRewards', type: 'bool' },
+  ]);
+});
+
 test('getYmaxWitness for OpenPortfolio', t => {
   const allocations: TargetAllocation[] = [
     { instrument: 'Aave_Arbitrum', portion: 10000n },
@@ -187,6 +360,86 @@ test('getYmaxWitness for OpenPortfolio', t => {
     type: 'YmaxV1OpenPortfolio',
   });
   t.deepEqual(witness.witness, { allocations });
+});
+
+test('getYmaxWitness for OpenPortfolio with constrained grantee permissions', t => {
+  const allocations: TargetAllocation[] = [
+    { instrument: 'Aave_Arbitrum', portion: 10000n },
+  ];
+  const grantee = {
+    address: 'agoric1exampleagentaddress',
+    permissions: {
+      allocation: true,
+      maxWeightBps: 1_500n,
+      minVaultTvlUsd: 10_000_000n,
+      maxVaultShareBps: 1_000n,
+    },
+  };
+
+  const witness = getYmaxWitness('OpenPortfolio', { allocations, grantee });
+
+  // `features` is optional and unused here, so it's dropped from the type,
+  // and `PortfolioAutoFeatures` is no longer reachable/included either.
+  t.deepEqual(witness.witnessTypes.YmaxV1OpenPortfolio, [
+    { name: 'allocations', type: 'Allocation[]' },
+    { name: 'grantee', type: 'DelegationGrantee' },
+  ]);
+  t.deepEqual(witness.witnessTypes.DelegationGrantee, [
+    { name: 'address', type: 'string' },
+    { name: 'permissions', type: 'PortfolioPermissions' },
+  ]);
+  t.deepEqual(witness.witnessTypes.PortfolioPermissions, [
+    { name: 'allocation', type: 'bool' },
+    { name: 'maxWeightBps', type: 'uint256' },
+    { name: 'minVaultTvlUsd', type: 'uint256' },
+    { name: 'maxVaultShareBps', type: 'uint256' },
+  ]);
+  t.falsy(witness.witnessTypes.PortfolioAutoFeatures);
+  t.deepEqual(witness.witness, { allocations, grantee });
+});
+
+test('getYmaxWitness for OpenPortfolio with auto-features, drops unused optional grantee', t => {
+  const allocations: TargetAllocation[] = [
+    { instrument: 'Aave_Arbitrum', portion: 10000n },
+  ];
+  const features = { rebalance: true };
+
+  const witness = getYmaxWitness('OpenPortfolio', { allocations, features });
+
+  t.deepEqual(witness.witnessTypes.YmaxV1OpenPortfolio, [
+    { name: 'allocations', type: 'Allocation[]' },
+    { name: 'features', type: 'PortfolioAutoFeatures' },
+  ]);
+  t.deepEqual(witness.witnessTypes.PortfolioAutoFeatures, [
+    { name: 'rebalance', type: 'bool' },
+  ]);
+  t.falsy(witness.witnessTypes.DelegationGrantee);
+  t.deepEqual(witness.witness, { allocations, features });
+});
+
+test('getYmaxWitness for OpenPortfolioWithGrant nests grantee fields', t => {
+  const allocations: TargetAllocation[] = [
+    { instrument: 'Aave_Arbitrum', portion: 10000n },
+  ];
+  const grantee = {
+    address: 'agoric1exampleagentaddress',
+    permissions: { allocation: true },
+  };
+
+  const witness = getYmaxWitness('OpenPortfolioWithGrant', {
+    allocations,
+    grantee,
+  });
+
+  t.deepEqual(witness.witnessTypes.YmaxV1OpenPortfolioWithGrant, [
+    { name: 'allocations', type: 'Allocation[]' },
+    { name: 'grantee', type: 'DelegationGrantee' },
+  ]);
+  t.deepEqual(witness.witnessTypes.DelegationGrantee, [
+    { name: 'address', type: 'string' },
+    { name: 'permissions', type: 'PortfolioPermissions' },
+  ]);
+  t.deepEqual(witness.witness, { allocations, grantee });
 });
 
 test('getYmaxWitness for Deposit', t => {
@@ -211,31 +464,30 @@ test('validateYmaxDomain passes for valid domain', t => {
   t.notThrows(() => validateYmaxDomain(domain));
 });
 
-test('validateYmaxDomain throws for invalid name', t => {
-  const domain = {
-    name: 'WrongName',
-    version: '1',
-    chainId: 42161n,
-    verifyingContract: MOCK_CONTRACT_ADDRESS,
-  };
-
-  t.throws(() => validateYmaxDomain(domain), {
+for (const domainThrowCase of [
+  {
+    title: 'invalid name',
+    domain: {
+      name: 'WrongName',
+      version: '1',
+      chainId: 42161n,
+      verifyingContract: MOCK_CONTRACT_ADDRESS,
+    },
     message: /Invalid Ymax domain name/,
-  });
-});
-
-test('validateYmaxDomain throws for invalid version', t => {
-  const domain = {
-    name: 'Ymax',
-    version: '2',
-    chainId: 42161n,
-    verifyingContract: MOCK_CONTRACT_ADDRESS,
-  };
-
-  t.throws(() => validateYmaxDomain(domain), {
+  },
+  {
+    title: 'invalid version',
+    domain: {
+      name: 'Ymax',
+      version: '2',
+      chainId: 42161n,
+      verifyingContract: MOCK_CONTRACT_ADDRESS,
+    },
     message: /Invalid Ymax domain version/,
-  });
-});
+  },
+] satisfies DomainThrowCase[]) {
+  test(domainThrowCase.title, throwsYmaxDomainMacro, domainThrowCase);
+}
 
 test('validateYmaxDomain validates contract addresses', t => {
   const validAddresses = {
@@ -264,37 +516,36 @@ test('validateYmaxDomain throws for non bigint chain ID', t => {
   });
 });
 
-test('validateYmaxDomain throws for unknown chain ID', t => {
-  const validAddresses = {
-    '42161': MOCK_CONTRACT_ADDRESS,
-  };
-  const domain = {
-    name: 'Ymax',
-    version: '1',
-    chainId: 1n, // mainnet, not in validAddresses
-    verifyingContract: MOCK_CONTRACT_ADDRESS,
-  };
-
-  t.throws(() => validateYmaxDomain(domain, validAddresses), {
-    message: /chain ID/,
-  });
-});
-
-test('validateYmaxDomain throws for wrong contract address', t => {
-  const validAddresses = {
-    '42161': MOCK_CONTRACT_ADDRESS,
-  };
-  const domain = {
-    name: 'Ymax',
-    version: '1',
-    chainId: 42161n,
-    verifyingContract: '0x0000000000000000000000000000000000000000' as const,
-  };
-
-  t.throws(() => validateYmaxDomain(domain, validAddresses), {
-    message: /verifying contract/,
-  });
-});
+for (const domainThrowCase of [
+  {
+    title: 'unknown chain ID',
+    domain: {
+      name: 'Ymax',
+      version: '1',
+      chainId: 1n, // mainnet, not in validAddresses
+      verifyingContract: MOCK_CONTRACT_ADDRESS,
+    },
+    validAddresses: {
+      '42161': MOCK_CONTRACT_ADDRESS,
+    },
+    message: /Unknown chain ID/,
+  },
+  {
+    title: 'wrong contract address',
+    domain: {
+      name: 'Ymax',
+      version: '1',
+      chainId: 42161n,
+      verifyingContract: '0x0000000000000000000000000000000000000000' as const,
+    },
+    validAddresses: {
+      '42161': MOCK_CONTRACT_ADDRESS,
+    },
+    message: /Invalid verifying contract/,
+  },
+] satisfies DomainThrowCase[]) {
+  test(domainThrowCase.title, throwsYmaxDomainMacro, domainThrowCase);
+}
 
 test('validateYmaxDomain is case-insensitive for address comparison', t => {
   const validAddresses = {
@@ -355,40 +606,38 @@ test('validateYmaxOperationTypeName throws for invalid type', t => {
   });
 });
 
-test('splitWitnessFieldType parses OpenPortfolio witness type', t => {
-  t.deepEqual(splitWitnessFieldType('YmaxV1OpenPortfolio'), {
-    domain: { name: 'Ymax', version: '1' },
-    primaryType: 'OpenPortfolio',
-  });
-});
+type WitnessSplitCase = {
+  witnessType: Parameters<typeof splitWitnessFieldType>[0];
+  primaryType: OperationTypeNames;
+};
 
-test('splitWitnessFieldType parses Deposit witness type', t => {
-  t.deepEqual(splitWitnessFieldType('YmaxV1Deposit'), {
+const splitWitnessFieldTypeMacro = (
+  t: ExecutionContext,
+  { witnessType, primaryType }: WitnessSplitCase,
+) => {
+  t.deepEqual(splitWitnessFieldType(witnessType), {
     domain: { name: 'Ymax', version: '1' },
-    primaryType: 'Deposit',
+    primaryType,
   });
-});
+};
 
-test('splitWitnessFieldType parses Withdraw witness type', t => {
-  t.deepEqual(splitWitnessFieldType('YmaxV1Withdraw'), {
-    domain: { name: 'Ymax', version: '1' },
-    primaryType: 'Withdraw',
-  });
-});
+splitWitnessFieldTypeMacro.title = (
+  _providedTitle,
+  { witnessType }: WitnessSplitCase,
+) => `splitWitnessFieldType parses ${witnessType}`;
 
-test('splitWitnessFieldType parses Rebalance witness type', t => {
-  t.deepEqual(splitWitnessFieldType('YmaxV1Rebalance'), {
-    domain: { name: 'Ymax', version: '1' },
-    primaryType: 'Rebalance',
-  });
-});
-
-test('splitWitnessFieldType parses SetTargetAllocation witness type', t => {
-  t.deepEqual(splitWitnessFieldType('YmaxV1SetTargetAllocation'), {
-    domain: { name: 'Ymax', version: '1' },
+for (const witnessCase of [
+  { witnessType: 'YmaxV1OpenPortfolio', primaryType: 'OpenPortfolio' },
+  { witnessType: 'YmaxV1Deposit', primaryType: 'Deposit' },
+  { witnessType: 'YmaxV1Withdraw', primaryType: 'Withdraw' },
+  { witnessType: 'YmaxV1Rebalance', primaryType: 'Rebalance' },
+  {
+    witnessType: 'YmaxV1SetTargetAllocation',
     primaryType: 'SetTargetAllocation',
-  });
-});
+  },
+] satisfies WitnessSplitCase[]) {
+  test(witnessCase.witnessType, splitWitnessFieldTypeMacro, witnessCase);
+}
 
 test('splitWitnessFieldType throws for invalid format', t => {
   t.throws(() => splitWitnessFieldType('InvalidFormat' as any), {
@@ -399,6 +648,24 @@ test('splitWitnessFieldType throws for invalid format', t => {
 // XXX: Move to `types.test-d.ts`
 // Type-level tests (these just need to compile)
 test('YmaxOperationType types are correctly inferred', t => {
+  const grant: YmaxOperationType<'Grant'> = {
+    accountHolder: 'agoric1agent',
+    permissions: { allocation: true, maxWeightBps: 1_500n },
+    portfolio: 0n,
+  };
+  t.is(grant.permissions.maxWeightBps, 1_500n);
+
+  const invalidGrant: YmaxOperationType<'Grant'> = {
+    accountHolder: 'agoric1agent',
+    permissions: {
+      allocation: true,
+      // @ts-expect-error uint256 basis-point values are bigint
+      maxWeightBps: 1_500,
+    },
+    portfolio: 0n,
+  };
+  t.truthy(invalidGrant);
+
   // OpenPortfolio type
   const openPortfolio: YmaxOperationType<'OpenPortfolio'> = {
     allocations: [{ instrument: 'test', portion: 100n }],

@@ -1,5 +1,4 @@
 /* eslint-disable @jessie.js/safe-await-separator */
-/* eslint-env node */
 
 import childProcessAmbient from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -71,10 +70,10 @@ import type { CoreEvalSDKType } from '@agoric/cosmic-proto/swingset/swingset.js'
 import { computronCounter } from '@agoric/cosmic-swingset/src/computron-counter.js';
 import { defaultBeansPerVatCreation } from '@agoric/cosmic-swingset/src/sim-params.js';
 import type { GovernancePublishedPathTypes } from '@agoric/governance';
-import type { EconomyBootstrapPowers } from '@agoric/inter-protocol/src/proposals/econ-behaviors.js';
+import type { BootstrapPowers } from '@agoric/vats/src/core/types.js';
 import { base64ToBytes } from '@agoric/network';
 import type { SwingsetController } from '@agoric/swingset-vat/src/controller/controller.js';
-import type { IBCDowncallMethod, IBCMethod } from '@agoric/vats';
+import type { BridgeHandler, IBCDowncallMethod, IBCMethod } from '@agoric/vats';
 import type { BootstrapRootObject } from '@agoric/vats/src/core/lib-boot.js';
 import type { ERef } from '@agoric/vow';
 import type { EProxy } from '@endo/eventual-send';
@@ -120,29 +119,24 @@ const makeConfigCacheKey = ({
   defaultManagerType: ManagerType;
   discriminator: string;
   configOverrides: Partial<SwingSetConfig>;
-}) => {
-  const normalizedOverrides = JSON.parse(
-    JSON.stringify(configOverrides ?? {}),
-  ) as Partial<SwingSetConfig>;
-  return JSON.stringify({
+}) =>
+  JSON.stringify({
     bundleDir,
     configPath,
     defaultManagerType,
     discriminator,
-    configOverrides: normalizedOverrides,
+    configOverrides: configOverrides ?? {},
   });
-};
 
 // Releases are immutable, so we can cache them.
 // Doesn't help in CI but speeds up local development.
 // CI is on Github Actions, so fetching is reliable.
 // Files appear in a .cache directory.
-export const fetchCached = NodeFetchCache.create({
+const fetchCached = NodeFetchCache.create({
   cache: new FileSystemCache(),
 }) as unknown as typeof globalThis.fetch;
 
-type BootstrapVatItemMap = EconomyBootstrapPowers['consume'] &
-  Record<string, unknown>;
+type BootstrapVatItemMap = BootstrapPowers['consume'] & Record<string, unknown>;
 
 type ConsumeBootstrapItem<BootstrapVatItems extends BootstrapVatItemMap> = {
   <N extends keyof BootstrapVatItems>(name: N): BootstrapVatItems[N];
@@ -156,8 +150,7 @@ type BootstrapPublishedPathTypes = GovernancePublishedPathTypes;
  * Elaboration of EVProxy with knowledge of bootstrap space in these tests.
  */
 export type BootstrapEV<
-  BootstrapVatItems extends BootstrapVatItemMap =
-    EconomyBootstrapPowers['consume'],
+  BootstrapVatItems extends BootstrapVatItemMap = BootstrapPowers['consume'],
 > = EProxy & {
   sendOnly: (presence: unknown) => Record<string, (...args: any) => void>;
   vat: <N extends string>(
@@ -171,8 +164,7 @@ export type BootstrapEV<
 };
 
 const makeBootstrapRunUtils = <
-  BootstrapVatItems extends BootstrapVatItemMap =
-    EconomyBootstrapPowers['consume'],
+  BootstrapVatItems extends BootstrapVatItemMap = BootstrapPowers['consume'],
 >(
   controller: SwingsetController,
   harness?: RunHarness,
@@ -187,10 +179,6 @@ const keysToObject = <K extends PropertyKey, V>(
   return Object.fromEntries(keys.map((key, i) => [key, valueMaker(key, i)]));
 };
 
-/**
- * AVA's default t.deepEqual() is nearly unreadable for sorted arrays of
- * strings.
- */
 /**
  * Compare two arrays of property keys for equality in a way that's more readable
  * in AVA test output than the default t.deepEqual().
@@ -225,7 +213,7 @@ export const keyArrayEqual = (
    `defaultManagerType`)
  * @returns Path to the generated config file
  */
-export const getNodeTestVaultsConfig = async ({
+const getNodeTestVaultsConfig = async ({
   bundleDir = sharedBundleCachePath,
   configPath,
   defaultManagerType = 'local' as ManagerType,
@@ -924,7 +912,7 @@ export const matchAmount = (
  * @param value - Value object to test
  * @param ref - Reference value object to compare against
  */
-export const matchValue = (t: AvaT, value, ref) => {
+const matchValue = (t: AvaT, value, ref) => {
   matchRef(t, value.brand, ref.brand);
   t.is(value.denom, ref.denom);
   matchRef(t, value.issuer, ref.issuer);
@@ -1048,11 +1036,27 @@ const restoreFakeStorage = (
  * @param options.swingStorePath - Optional persistent swing-store directory path
  * @returns A test kit with various utilities for interacting with the SwingSet
  */
+export type MakeSwingsetTestKitOptions = {
+  configSpecifier?: string;
+  label?: string | undefined;
+  storage?: FakeStorage | undefined;
+  verbose?: boolean;
+  slogFile?: string | undefined;
+  profileVats?: string[];
+  debugVats?: string[];
+  defaultManagerType?: ManagerType;
+  harness?: RunHarness | undefined;
+  proposalBuildMode?: ProposalBuildMode;
+  resolveBase?: string;
+  configOverrides?: Partial<SwingSetConfig>;
+  snapshot?: SwingsetTestKitSnapshot | undefined;
+  swingStorePath?: string | undefined;
+};
+
 export const makeSwingsetTestKit = async <
   PublishedPathTypes extends ClientPublishedPathTypes =
     BootstrapPublishedPathTypes,
-  BootstrapVatItems extends BootstrapVatItemMap =
-    EconomyBootstrapPowers['consume'],
+  BootstrapVatItems extends BootstrapVatItemMap = BootstrapPowers['consume'],
 >(
   log: (..._: any[]) => void,
   bundleDir = sharedBundleCachePath,
@@ -1071,7 +1075,7 @@ export const makeSwingsetTestKit = async <
     configOverrides = {} as Partial<SwingSetConfig>,
     snapshot = undefined as SwingsetTestKitSnapshot | undefined,
     swingStorePath = undefined as string | undefined,
-  } = {},
+  }: MakeSwingsetTestKitOptions = {},
 ) => {
   const storage = storageOpt || restoreFakeStorage(snapshot?.storageSnapshot);
   const importSpec = createRequire(resolveBase).resolve;
@@ -1101,13 +1105,21 @@ export const makeSwingsetTestKit = async <
 
   const swingStore = snapshotDir
     ? await (async () => {
-        swingStoreClonePath = await fsAmbientPromises.mkdtemp(
-          join(tmpdir(), 'boot-swingset-fixture-'),
-        );
-        await fsAmbientPromises.cp(snapshotDir, swingStoreClonePath, {
+        let targetPath: string;
+        if (swingStorePath) {
+          // Caller-owned persistent location (e.g. for snapshot creation).
+          targetPath = swingStorePath;
+        } else {
+          // Anonymous clone that this kit will clean up on shutdown.
+          swingStoreClonePath = await fsAmbientPromises.mkdtemp(
+            join(tmpdir(), 'boot-swingset-snapshot-'),
+          );
+          targetPath = swingStoreClonePath;
+        }
+        await fsAmbientPromises.cp(snapshotDir, targetPath, {
           recursive: true,
         });
-        return openSwingStore(swingStoreClonePath);
+        return openSwingStore(targetPath);
       })()
     : snapshot?.swingStoreSerialized
       ? initSwingStore(null, { serialized: snapshot.swingStoreSerialized })
@@ -1115,7 +1127,22 @@ export const makeSwingsetTestKit = async <
         ? initSwingStore(swingStorePath)
         : initSwingStore();
   const { kernelStorage, hostStorage } = swingStore;
-  const { fromCapData } = boardSlottingMarshaller(slotToBoardRemote);
+  // Memoize board remotes by id so a given slot decodes to the *same* remotable
+  // across readPublished calls. Without this, slotToBoardRemote synthesizes a
+  // fresh Far per slot on every call, so brands/instances read from vstorage
+  // never share identity between reads — breaking deepEqual on amounts. (Same
+  // cache pattern as the deprecated makeFromBoard, kept inline to preserve the
+  // BoardRemote shape, i.e. getBoardId(), that agoricNamesRemotes relies on.)
+  const boardRemotes = new Map<string, ReturnType<typeof slotToBoardRemote>>();
+  const cachingSlotToBoardRemote = (boardId: string, iface?: string) => {
+    let remote = boardRemotes.get(boardId);
+    if (!remote) {
+      remote = slotToBoardRemote(boardId, iface ?? '');
+      boardRemotes.set(boardId, remote);
+    }
+    return remote;
+  };
+  const { fromCapData } = boardSlottingMarshaller(cachingSlotToBoardRemote);
 
   const readLatest = (path: string): any => {
     let data;
@@ -1448,33 +1475,47 @@ export const makeSwingsetTestKit = async <
     evals: materials.flatMap(e => e.evals),
     bundles: materials.flatMap(e => e.bundles),
   });
+  const installedProposalBundleIDs = new Set<string>();
+  let coreEvalBridgeHandlerP: Promise<BridgeHandler> | undefined;
+
+  const getProposalBundleID = (bundle: ProposalMaterials['bundles'][number]) =>
+    'endoZipBase64Sha512' in bundle
+      ? `b1-${bundle.endoZipBase64Sha512}`
+      : JSON.stringify(bundle);
 
   const evalProposal = async (proposalP: ERef<ProposalMaterials>) => {
     const { EV } = runUtils;
 
     const proposal = harden(
-      await profiler.measure(
-        'makeSwingsetTestKit.proposal.resolve',
-        () => proposalP,
+      await profiler.measure('makeSwingsetTestKit.proposal.resolve', () =>
+        Promise.resolve(proposalP),
       ),
     );
 
-    await profiler.measure(
+    const installedBundleCount = await profiler.measure(
       'makeSwingsetTestKit.proposal.installBundles',
       async () => {
-        const seenBundleHashes = new Set<string>();
+        let installed = 0;
         for (const bundle of proposal.bundles) {
-          const bundleHash = bundle.endoZipBase64Sha512 ?? bundle.endoZipBase64;
-          if (seenBundleHashes.has(bundleHash)) {
+          const bundleID = getProposalBundleID(bundle);
+          if (installedProposalBundleIDs.has(bundleID)) {
             continue;
           }
-          seenBundleHashes.add(bundleHash);
           await controller.validateAndInstallBundle(bundle);
+          installedProposalBundleIDs.add(bundleID);
+          installed += 1;
         }
+        return installed;
       },
       { bundleCount: proposal.bundles.length },
     );
-    log('installed', proposal.bundles.length, 'bundles');
+    log(
+      'installed',
+      installedBundleCount,
+      'new bundles from',
+      proposal.bundles.length,
+      'proposal bundles',
+    );
 
     log('executing proposal');
     const bridgeMessage = {
@@ -1482,9 +1523,13 @@ export const makeSwingsetTestKit = async <
       evals: proposal.evals,
     };
     log({ bridgeMessage });
-    const coreEvalBridgeHandler = await EV.vat('bootstrap').consumeItem(
-      'coreEvalBridgeHandler',
-    );
+    if (!coreEvalBridgeHandlerP) {
+      coreEvalBridgeHandlerP = profiler.measure(
+        'makeSwingsetTestKit.proposal.getCoreEvalBridgeHandler',
+        () => EV.vat('bootstrap').consumeItem('coreEvalBridgeHandler'),
+      );
+    }
+    const coreEvalBridgeHandler = await coreEvalBridgeHandlerP;
     await profiler.measure(
       'makeSwingsetTestKit.proposal.executeCoreEval',
       () => EV(coreEvalBridgeHandler).fromBridge(bridgeMessage),
@@ -1662,8 +1707,7 @@ export const makeSwingsetTestKit = async <
 export type SwingsetTestKit<
   PublishedPathTypes extends ClientPublishedPathTypes =
     BootstrapPublishedPathTypes,
-  BootstrapVatItems extends BootstrapVatItemMap =
-    EconomyBootstrapPowers['consume'],
+  BootstrapVatItems extends BootstrapVatItemMap = BootstrapPowers['consume'],
 > = Awaited<
   ReturnType<typeof makeSwingsetTestKit<PublishedPathTypes, BootstrapVatItems>>
 >;
@@ -1709,17 +1753,12 @@ export const makeSwingsetHarness = ({
 };
 
 /**
- *
- * @param {string} mt
- * @returns {asserts mt is ManagerType}
- */
-/**
  * Validates that a string is a valid SwingSet manager type.
  *
  * @param mt - The manager type string to validate
  * @throws If the string is not a valid manager type
  */
-export function insistManagerType(mt) {
+export function insistManagerType(mt: string): asserts mt is ManagerType {
   assert(['local', 'node-subprocess', 'xsnap', 'xs-worker'].includes(mt));
 }
 

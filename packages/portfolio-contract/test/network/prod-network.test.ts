@@ -1,3 +1,5 @@
+import '@endo/init/debug.js';
+
 import test from 'ava';
 import {
   AxelarChain,
@@ -82,6 +84,19 @@ const POOLS: ReadonlyArray<PoolKey> = [
   'ERC4626_morphoGauntletUsdcCore_Arbitrum',
   'ERC4626_morphoHyperithmUsdc_Arbitrum',
   'ERC4626_morphoGauntletUsdcPrime_Optimism',
+  'ERC4626_morphoGauntletUsdcPrime_Ethereum',
+  'ERC4626_morphoEthenaSteakhouseUsdc_Base',
+  'ERC4626_morphoKpkUsdcPrime_Ethereum',
+  'ERC4626_morphoRockawayxUsdcYield_Ethereum',
+  'ERC4626_morphoHumaUsdcMain_Ethereum',
+  'ERC4626_morphoSteakhouseHighYieldUsdcEdition_Base',
+  'ERC4626_morphoSteakhousePrimeUsdc_Ethereum',
+  'ERC4626_morphoSteakhouseConfidentialPrimeUsdc_Ethereum',
+  'ERC4626_morphoGauntletUsdcPrimeV2_Base',
+  'ERC4626_morphoGauntletUsdcFrontier_Base',
+  'ERC4626_morphoReEcosystemVault_Ethereum',
+  'ERC4626_morphoApyxUsdc_Ethereum',
+  'ERC4626_morphoRockawayxToriEcosystem_Ethereum',
 ];
 
 // Helpers

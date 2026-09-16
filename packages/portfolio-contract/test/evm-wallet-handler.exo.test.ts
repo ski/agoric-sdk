@@ -48,12 +48,15 @@ type DepositArgs = Parameters<PortfolioEVMFacet['deposit']>;
 
 type RebalanceArgs = Parameters<PortfolioEVMFacet['rebalance']>;
 
+type SetAutoFeatureArgs = Parameters<PortfolioEVMFacet['setAutoFeatures']>;
+
 type MockPortfolioCalls = {
   openPortfolioFromEVM: OpenPortfolioArgs[];
   validateEVMMessageDomain: ValidateEVMMessageDomainArgs[];
   withdraw: WithdrawArgs[];
   deposit: DepositArgs[];
   rebalance: RebalanceArgs[];
+  setAutoFeatures: SetAutoFeatureArgs[];
 };
 
 /**
@@ -107,6 +110,34 @@ const makeMockPortfolioEvmHandler = ({
     withdraw(...args: WithdrawArgs) {
       calls.withdraw.push(args);
       return 'withdraw-flow';
+    },
+    grant(..._args: Parameters<PortfolioEVMFacet['grant']>) {
+      // Not exercised by existing tests; present so the mock satisfies the
+      // facet type after the security fix moved delegation onto evmHandler.
+      return vowTools.asVow(() => ({
+        portfolioId,
+        policyVersion: 1,
+        agentId: 1,
+      }));
+    },
+    changePermissions(
+      ..._args: Parameters<PortfolioEVMFacet['changePermissions']>
+    ) {
+      throw Error('Not implemented');
+    },
+    revoke(..._args: Parameters<PortfolioEVMFacet['revoke']>) {
+      throw Error('Not implemented');
+    },
+    setAutoFeatures(
+      ..._args: Parameters<PortfolioEVMFacet['setAutoFeatures']>
+    ) {
+      calls.setAutoFeatures.push(_args);
+      const [enabledAutoFeatures] = _args;
+      return vowTools.asVow(() => ({
+        portfolioId,
+        policyVersion: 1,
+        enabledAutoFeatures,
+      }));
     },
   });
 };
@@ -248,6 +279,7 @@ const makeHandleOperationTestSetup = (
     withdraw: [],
     deposit: [],
     rebalance: [],
+    setAutoFeatures: [],
   };
 
   let nextPortfolioId = 1;
@@ -411,6 +443,227 @@ test('handleOperation - openPortfolio', async t => {
   t.snapshot([...mockWallet.portfolios.keys()], 'Portfolio IDs');
   t.snapshot(getCalls(), 'Calls');
   t.snapshot(getStatuses(), 'Published Statuses');
+});
+
+type AutoFeaturesVariant = {
+  operation: 'OpenPortfolio' | 'OpenPortfolioWithAutoFeatures';
+  namePrefix: string;
+};
+
+const openPortfolioAutoFeaturesMacro = test.macro({
+  title: (_providedTitle, { operation }: AutoFeaturesVariant) =>
+    `handleOperation - openPortfolio with auto-features (${
+      operation === 'OpenPortfolio'
+        ? 'optional features field'
+        : 'legacy OpenPortfolioWithAutoFeatures type'
+    })`,
+  exec: async (t, { operation, namePrefix }: AutoFeaturesVariant) => {
+    const { zone } = t.context;
+    const {
+      vowTools,
+      getCalls,
+      mockWallet,
+      mockStorageNode,
+      getStatuses,
+      handleOperation,
+    } = makeHandleOperationTestSetup(zone, 'vow1', {
+      namePrefix,
+    });
+
+    // Create an OpenPortfolio operation with auto-features enabled (the
+    // optional `features` field), or the dedicated (pre-optional-fields)
+    // OpenPortfolioWithAutoFeatures operation, which remains supported for
+    // backward compatibility.
+    const openPortfolioOperationDetails: YmaxOperationDetails<
+      typeof operation
+    > &
+      Required<Pick<FullMessageDetails, 'permitDetails'>> = {
+      operation,
+      domain: {
+        name: 'Ymax',
+        version: '1',
+        chainId: 42161n,
+        verifyingContract: '0xVerifyingContractAddress' as const,
+      },
+      data: {
+        allocations: [{ instrument: 'inst1', portion: 100n }],
+        features: { rebalance: true },
+      },
+      permitDetails: {
+        chainId: 42161n,
+        token: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831' as const,
+        amount: 1_000_000n,
+        spender: '0xSpenderAddress' as const,
+        permit2Payload: {
+          owner: '0xOwnerAddress' as const,
+          witness: '0xWitnessData' as const,
+          witnessTypeString: 'WitnessTypeString' as const,
+          permit: {
+            permitted: {
+              token: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831' as const,
+              amount: 1_000_000n,
+            },
+            nonce: 123n,
+            deadline: 1700000000n,
+          },
+          signature: '0xSignatureData' as const,
+        },
+      },
+    } as YmaxOperationDetails<typeof operation> &
+      Required<Pick<FullMessageDetails, 'permitDetails'>>;
+
+    // Call handleOperation
+    const resultVow = handleOperation({
+      wallet: mockWallet,
+      storageNode: mockStorageNode,
+      address: openPortfolioOperationDetails.permitDetails.permit2Payload.owner,
+      operationDetails: harden(openPortfolioOperationDetails),
+      nonce: 123n,
+      deadline: 1700000000n,
+    });
+
+    // Wait for the vow to settle
+    await vowTools.when(resultVow);
+
+    t.snapshot([...mockWallet.portfolios.keys()], 'Portfolio IDs');
+    t.snapshot(getCalls(), 'Calls');
+    t.snapshot(getStatuses(), 'Published Statuses');
+  },
+});
+
+test(openPortfolioAutoFeaturesMacro, {
+  operation: 'OpenPortfolio',
+  namePrefix: 'test1b_',
+});
+test(openPortfolioAutoFeaturesMacro, {
+  operation: 'OpenPortfolioWithAutoFeatures',
+  namePrefix: 'test1b2_',
+});
+
+type GrantVariant = {
+  operation: 'OpenPortfolio' | 'OpenPortfolioWithGrant';
+  namePrefix: string;
+};
+
+const openPortfolioGrantMacro = test.macro({
+  title: (_providedTitle, { operation }: GrantVariant) =>
+    `handleOperation - openPortfolio with grant (${
+      operation === 'OpenPortfolio'
+        ? 'optional grantee field'
+        : 'legacy OpenPortfolioWithGrant type'
+    })`,
+  exec: async (t, { operation, namePrefix }: GrantVariant) => {
+    const { zone } = t.context;
+    const {
+      vowTools,
+      getCalls,
+      mockWallet,
+      mockStorageNode,
+      getStatuses,
+      handleOperation,
+    } = makeHandleOperationTestSetup(zone, 'vow1', {
+      namePrefix,
+    });
+
+    // Create an OpenPortfolio operation with a grantee (the optional
+    // `grantee` field), or the dedicated (pre-optional-fields)
+    // OpenPortfolioWithGrant operation, which remains supported for backward
+    // compatibility: create the portfolio AND delegate control to an
+    // automation agent in a single signed message.
+    const granteeAddress = 'agoric1exampleagentaddress';
+    const openPortfolioOperationDetails: YmaxOperationDetails<
+      typeof operation
+    > &
+      Required<Pick<FullMessageDetails, 'permitDetails'>> = {
+      operation,
+      domain: {
+        name: 'Ymax',
+        version: '1',
+        chainId: 42161n,
+        verifyingContract: '0xVerifyingContractAddress' as const,
+      },
+      data: {
+        allocations: [{ instrument: 'inst1', portion: 100n }],
+        grantee: {
+          address: granteeAddress,
+          permissions: { allocation: true, rebalance: false },
+        },
+      },
+      permitDetails: {
+        chainId: 42161n,
+        token: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831' as const,
+        amount: 1_000_000n,
+        spender: '0xSpenderAddress' as const,
+        permit2Payload: {
+          owner: '0xOwnerAddress' as const,
+          witness: '0xWitnessData' as const,
+          witnessTypeString: 'WitnessTypeString' as const,
+          permit: {
+            permitted: {
+              token: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831' as const,
+              amount: 1_000_000n,
+            },
+            nonce: 123n,
+            deadline: 1700000000n,
+          },
+          signature: '0xSignatureData' as const,
+        },
+      },
+    } as YmaxOperationDetails<typeof operation> &
+      Required<Pick<FullMessageDetails, 'permitDetails'>>;
+
+    // Call handleOperation
+    const resultVow = handleOperation({
+      wallet: mockWallet,
+      storageNode: mockStorageNode,
+      address: openPortfolioOperationDetails.permitDetails.permit2Payload.owner,
+      operationDetails: harden(openPortfolioOperationDetails),
+      nonce: 123n,
+      deadline: 1700000000n,
+    });
+
+    // Wait for the vow to settle
+    await vowTools.when(resultVow);
+
+    // The combined operation is recognized as an "open" operation (no
+    // pre-existing portfolioId is looked up) and routes to openPortfolioFromEVM,
+    // which forwards the full data — including the grant fields — so the contract
+    // can create the portfolio and deliver the delegation in the same call. The
+    // grant delivery itself lives in openPortfolioFromEVM (exercised by the
+    // contract-level tests); here we verify the handler dispatch and payload.
+    const calls = getCalls();
+    t.is(
+      calls.openPortfolioFromEVM.length,
+      1,
+      `${operation} routes to openPortfolioFromEVM`,
+    );
+    const [forwardedData] = calls.openPortfolioFromEVM[0];
+    t.deepEqual(
+      forwardedData,
+      openPortfolioOperationDetails.data,
+      'forwards allocations and grantee parameters',
+    );
+    t.deepEqual(
+      [...mockWallet.portfolios.keys()],
+      [1n],
+      'creates exactly one portfolio',
+    );
+    const statuses = getStatuses();
+    t.truthy(statuses.length, 'publishes a message status');
+    t.false(
+      statuses.some(s => 'error' in s && s.error !== undefined),
+      'no error status published',
+    );
+  },
+});
+
+test(openPortfolioGrantMacro, {
+  operation: 'OpenPortfolio',
+  namePrefix: 'test1c_',
+});
+test(openPortfolioGrantMacro, {
+  operation: 'OpenPortfolioWithGrant',
+  namePrefix: 'test1c2_',
 });
 
 test('handleOperation - openPortfolio requires permitDetails', async t => {
@@ -699,6 +952,52 @@ test('handleOperation invokes setTargetAllocation with correct parameters', asyn
     address: '0xEvmWalletAddress',
     operationDetails: harden(setAllocationDetails),
     nonce: 99n,
+    deadline: 1700000000n,
+  });
+
+  await vowTools.when(resultVow);
+
+  t.snapshot([...mockWallet.portfolios.keys()], 'Portfolio IDs');
+  t.snapshot(getCalls(), 'Calls');
+  t.snapshot(getStatuses(), 'Published Statuses');
+});
+
+test('handleOperation invokes setAutoFeatures with correct parameters', async t => {
+  const { zone } = t.context;
+  const {
+    vowTools,
+    getCalls,
+    mockWallet,
+    mockStorageNode,
+    getStatuses,
+    handleOperation,
+  } = makeHandleOperationTestSetup(zone, 'vow7b', {
+    portfolios: [{ id: 9 }],
+    namePrefix: 'test7b_',
+  });
+
+  const setAutoFeaturesDetails: YmaxOperationDetails<'SetAutoFeatures'> = {
+    operation: 'SetAutoFeatures',
+    domain: {
+      name: 'Ymax',
+      version: '1',
+      chainId: 42161n,
+      verifyingContract: '0xVerifyingContractAddress' as const,
+    },
+    data: {
+      features: {
+        rebalance: true,
+      },
+      portfolio: 9n,
+    },
+  };
+
+  const resultVow = handleOperation({
+    wallet: mockWallet,
+    storageNode: mockStorageNode,
+    address: '0xEvmWalletAddress',
+    operationDetails: harden(setAutoFeaturesDetails),
+    nonce: 100n,
     deadline: 1700000000n,
   });
 

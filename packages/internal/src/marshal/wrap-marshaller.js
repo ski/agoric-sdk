@@ -200,9 +200,9 @@ export const wrapRemoteMarshallerSendSlotsOnly = (
     let hasRemoteCap = false;
     const { length } = slots;
     /** @type {(RemotableSlotWrapper<NonNullable<Slot>> | null | undefined)[]} */
-    const slotWrapperMappedSlots = Array.from({ length });
+    const slotWrapperMappedSlots = new Array(length).fill(undefined);
     /** @type {(object | null | undefined)[]} */
-    const locallyResolvedCapSlots = Array.from({ length });
+    const locallyResolvedCapSlots = new Array(length).fill(undefined);
 
     for (const [index, slot] of slots.entries()) {
       if (slot === null) {
@@ -248,7 +248,7 @@ export const wrapRemoteMarshallerSendSlotsOnly = (
       }
     }
 
-    return harden(locallyResolvedCapSlots);
+    return harden(/** @type {(object | null)[]} */ (locallyResolvedCapSlots));
   };
 
   /**
@@ -263,14 +263,14 @@ export const wrapRemoteMarshallerSendSlotsOnly = (
    */
   const mapCapsToSlots = async caps => {
     if (caps.length === 0) {
-      return caps;
+      return /** @type {Slot[]} */ (caps);
     }
     let hasRemoteCap = false;
     const { length } = caps;
     /** @type {(Slot | null | undefined)[]} */
-    const locallyResolvedSlots = Array.from({ length });
+    const locallyResolvedSlots = new Array(length).fill(undefined);
     /** @type {(object | null | undefined)[]} */
-    const remoteCapsToResolve = Array.from({ length });
+    const remoteCapsToResolve = new Array(length).fill(undefined);
 
     for (const [index, cap] of caps.entries()) {
       if (cap === null) {
@@ -294,8 +294,9 @@ export const wrapRemoteMarshallerSendSlotsOnly = (
 
     await null;
     if (hasRemoteCap) {
-      const remotelyResolvedSlotsCapData =
-        await E(marshaller).toCapData(remoteCapsToResolve);
+      const remotelyResolvedSlotsCapData = await E(marshaller).toCapData(
+        /** @type {Passable} */ (remoteCapsToResolve),
+      );
       try {
         /** @type {(RemotableSlotWrapper<Slot> | null | undefined)[]} */
         const slotWrapperMappedSlots = slotWrapperMarshaller.fromCapData(
@@ -368,7 +369,9 @@ export const wrapRemoteMarshallerSendSlotsOnly = (
    */
   const toCapData = async val => {
     const capData = passThroughMarshaller.toCapData(val);
-    const mappedSlots = await mapCapsToSlots(capData.slots);
+    const mappedSlots = await mapCapsToSlots(
+      /** @type {object[]} */ (capData.slots),
+    );
     return harden({ ...capData, slots: mappedSlots });
   };
 

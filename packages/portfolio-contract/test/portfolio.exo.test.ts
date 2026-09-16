@@ -3,15 +3,17 @@
 import { test } from '@agoric/zoe/tools/prepare-test-env-ava.js';
 import type { ThrowsExpectation } from 'ava';
 
-import { AmountMath, makeIssuerKit } from '@agoric/ertp';
+import { makeIssuerKit } from '@agoric/ertp';
 import {
   fromTypedEntries,
   typedEntries,
   type Callable,
 } from '@agoric/internal';
 import type { StorageNode } from '@agoric/internal/src/lib-chainStorage.js';
+import { makeFakeStorageKit } from '@agoric/internal/src/storage-test-utils.js';
 import { eventLoopIteration } from '@agoric/internal/src/testing-utils.js';
 import fetchedChainInfo from '@agoric/orchestration/src/fetched-chain-info.js';
+import { PortfolioPlannerAgent } from '@agoric/portfolio-api';
 import type { AxelarChain } from '@agoric/portfolio-api';
 import type { TargetAllocation as EIP712Allocation } from '@agoric/portfolio-api/src/evm-wallet/eip712-messages.js';
 import type { PermitDetails } from '@agoric/portfolio-api/src/evm-wallet/message-handler-helpers.js';
@@ -26,13 +28,13 @@ import {
   preparePortfolioKit,
   type AccountInfoFor,
 } from '../src/portfolio.exo.ts';
+import type { LocalAccount } from '../src/portfolio.flows.ts';
 import { PositionStateShape } from '../src/pos.exo.ts';
 import type { StatusFor } from '../src/type-guards.ts';
-import { contractsMock } from './mocks.ts';
-import { axelarCCTPConfig } from './supports.ts';
-import type { LocalAccount } from '../src/portfolio.flows.ts';
 import { predictWalletAddress } from '../src/utils/evm-orch-factory.ts';
 import { predictRemoteAccountAddress } from '../src/utils/evm-orch-router.ts';
+import { contractsMock } from './mocks.ts';
+import { axelarCCTPConfig, makeStorageTools } from './supports.ts';
 
 const { brand: USDC } = makeIssuerKit('USDC');
 
@@ -63,17 +65,27 @@ const makeSpies = <T extends Record<string, Callable>>(
   return { spies, log };
 };
 
-const makeTestSetup = () => {
+const makeTestSetup = (
+  opts: {
+    storage?: ReturnType<typeof makeFakeStorageKit>;
+  } = {},
+) => {
   const zone = makeHeapZone();
   const board = makeFakeBoard();
   const marshaller = board.getReadonlyMarshaller();
   const vowTools = prepareVowTools(zone);
 
-  const depStubs: Pick<PortfolioKitDeps, 'rebalance' | 'executePlan'> = {
+  const depStubs: Pick<
+    PortfolioKitDeps,
+    'rebalance' | 'executePlan' | 'deliverDelegation'
+  > = {
     rebalance: (..._args: Parameters<PortfolioKitDeps['rebalance']>) =>
       vowTools.asVow(() => {}),
     executePlan: (..._args: Parameters<PortfolioKitDeps['executePlan']>) =>
       vowTools.asVow(() => {}),
+    deliverDelegation: async (
+      ..._args: Parameters<PortfolioKitDeps['deliverDelegation']>
+    ) => {},
   };
 
   const { spies, log: callLog } = makeSpies(depStubs);
@@ -132,8 +144,12 @@ const makeTestSetup = () => {
     axelar: agoricConns[fetchedChainInfo.axelar.chainId].transferChannel,
   } as const;
 
+  const portfoliosNode = opts.storage
+    ? opts.storage.rootNode.makeChildNode('ymax0').makeChildNode('portfolios')
+    : makeMockNode('published.ymax0.portfolios');
+
   const makePortfolioKit = preparePortfolioKit(zone, {
-    portfoliosNode: makeMockNode('published.ymax0.portfolios'),
+    portfoliosNode,
     marshaller,
     usdcBrand: USDC,
     vowTools,
@@ -156,6 +172,7 @@ const makeTestSetup = () => {
     predictMockRemoteAccountAddress,
     vowTools,
     getCallLog: () => callLog.slice(),
+    ...(opts.storage ? makeStorageTools(opts.storage) : {}),
   };
 };
 
@@ -437,7 +454,7 @@ type EVMDepositRemoteAccountConfig = {
 };
 
 const doEVMDeposit = test.macro(
-  (
+  async (
     t,
     params: {
       remoteAccount?: EVMDepositRemoteAccountConfig | undefined;
@@ -448,13 +465,15 @@ const doEVMDeposit = test.macro(
   ) => {
     const ownerAddress =
       '0x6666666666666666666666666666666666666666' as Address;
+    const storage = makeFakeStorageKit('published', { sequence: true });
     const {
       makePortfolioKit,
       makeMockLCA,
       predictMockWalletAddress,
       predictMockRemoteAccountAddress,
       getCallLog,
-    } = makeTestSetup();
+      getPortfolioStatus,
+    } = makeTestSetup({ storage });
     const { evmHandler, manager, reader } = makePortfolioKit({
       portfolioId: 454,
       sourceAccountId: `eip155:42161:${ownerAddress}`,
@@ -552,11 +571,7 @@ const doEVMDeposit = test.macro(
         ,
         {},
         ,
-        {
-          type: 'deposit',
-          amount: AmountMath.make(USDC, 1_000n),
-          fromChain: 'Arbitrum',
-        },
+        undefined,
         { flowId: 1 },
         ,
         {
@@ -567,6 +582,15 @@ const doEVMDeposit = test.macro(
         },
       ],
     ]);
+    t.like(await getPortfolioStatus!(454), {
+      flowsRunning: {
+        flow1: {
+          type: 'deposit',
+          fromChain: 'Arbitrum',
+          amount: { value: 1_000n },
+        },
+      },
+    });
   },
 );
 
@@ -794,9 +818,12 @@ test('evmHandler withdraw check address', t => {
   );
 });
 
-test('evmHandler withdraw uses chainId from domain', t => {
+test('evmHandler withdraw uses chainId from domain', async t => {
   const ownerAddress = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' as const;
-  const { makePortfolioKit, getCallLog } = makeTestSetup();
+  const storage = makeFakeStorageKit('published', { sequence: true });
+  const { makePortfolioKit, getCallLog, getPortfolioStatus } = makeTestSetup({
+    storage,
+  });
   const { evmHandler } = makePortfolioKit({
     portfolioId: 4,
     sourceAccountId: `eip155:42161:${ownerAddress}`,
@@ -812,25 +839,20 @@ test('evmHandler withdraw uses chainId from domain', t => {
   });
 
   t.is(result, 'flow1');
-  t.like(getCallLog(), [
-    [
-      'executePlan',
-      ,
-      {},
-      ,
-      {
-        type: 'withdraw',
-        amount: AmountMath.make(USDC, amount),
-        toChain: 'Base',
-      },
-      { flowId: 1 },
-    ],
-  ]);
+  t.like(getCallLog(), [['executePlan', , {}, , undefined, { flowId: 1 }]]);
+  t.like(await getPortfolioStatus!(4), {
+    flowsRunning: {
+      flow1: { type: 'withdraw', toChain: 'Base', amount: { value: amount } },
+    },
+  });
 });
 
-test('evmHandler withdraw defaults to source chainId if domain missing', t => {
+test('evmHandler withdraw defaults to source chainId if domain missing', async t => {
   const ownerAddress = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' as const;
-  const { makePortfolioKit, getCallLog } = makeTestSetup();
+  const storage = makeFakeStorageKit('published', { sequence: true });
+  const { makePortfolioKit, getCallLog, getPortfolioStatus } = makeTestSetup({
+    storage,
+  });
   const { evmHandler } = makePortfolioKit({
     portfolioId: 5,
     sourceAccountId: `eip155:42161:${ownerAddress}`,
@@ -845,20 +867,16 @@ test('evmHandler withdraw defaults to source chainId if domain missing', t => {
   });
 
   t.is(result, 'flow1');
-  t.like(getCallLog(), [
-    [
-      'executePlan',
-      ,
-      {},
-      ,
-      {
+  t.like(getCallLog(), [['executePlan', , {}, , undefined, { flowId: 1 }]]);
+  t.like(await getPortfolioStatus!(5), {
+    flowsRunning: {
+      flow1: {
         type: 'withdraw',
-        amount: AmountMath.make(USDC, amount),
         toChain: 'Arbitrum',
+        amount: { value: amount },
       },
-      { flowId: 1 },
-    ],
-  ]);
+    },
+  });
 });
 
 test('evmHandler withdraw fails for unsupported chainId', t => {
@@ -947,9 +965,12 @@ test('evmHandler rebalance does not yet support deposit', t => {
   });
 });
 
-test('evmHandler rebalance with allocations sets new target allocation', t => {
+test('evmHandler rebalance with allocations sets new target allocation', async t => {
   const ownerAddress = '0xffffffffffffffffffffffffffffffffffffffff' as const;
-  const { makePortfolioKit, getCallLog } = makeTestSetup();
+  const storage = makeFakeStorageKit('published', { sequence: true });
+  const { makePortfolioKit, getCallLog, getPortfolioStatus } = makeTestSetup({
+    storage,
+  });
   const { evmHandler, reader } = makePortfolioKit({
     portfolioId: 10,
     sourceAccountId: `eip155:42161:${ownerAddress}`,
@@ -968,9 +989,10 @@ test('evmHandler rebalance with allocations sets new target allocation', t => {
     Beefy_compoundUsdc_Arbitrum: 40n,
   });
 
-  t.like(getCallLog(), [
-    ['executePlan', , {}, , { type: 'rebalance' }, { flowId: 1 }],
-  ]);
+  t.like(getCallLog(), [['executePlan', , {}, , undefined, { flowId: 1 }]]);
+  t.like(await getPortfolioStatus!(10), {
+    flowsRunning: { flow1: { type: 'rebalance' } },
+  });
 });
 
 test('evmHandler rebalance with allocations requires non-empty allocations', t => {
@@ -1015,4 +1037,662 @@ test('evmHandler rebalance without allocations fails without current target allo
   t.throws(() => evmHandler.rebalance(), {
     message: /rebalance requires targetAllocation to be set/,
   });
+});
+
+test('evmHandler grant passes only the delegation client to delivery', async t => {
+  const ownerAddress = '0x1212121212121212121212121212121212121212' as const;
+  const { makePortfolioKit, getCallLog, vowTools } = makeTestSetup();
+  const { evmHandler, delegationHelper } = makePortfolioKit({
+    portfolioId: 14,
+    sourceAccountId: `eip155:42161:${ownerAddress}`,
+  });
+  t.truthy(delegationHelper);
+
+  await vowTools.when(
+    evmHandler.grant('agoric1delegate', { allocation: true }),
+  );
+
+  const callLog = getCallLog();
+  t.is(callLog.length, 1);
+  t.is(callLog[0][0], 'deliverDelegation');
+  const [, client, portfolioId, agentId, grantee, permissions] = callLog[0] as [
+    'deliverDelegation',
+    ...Parameters<PortfolioKitDeps['deliverDelegation']>,
+  ];
+  t.truthy(client);
+  t.is(portfolioId, 14);
+  t.is(agentId, 1);
+  t.is(grantee, 'agoric1delegate');
+  t.deepEqual(permissions, { allocation: true });
+});
+
+test('evmHandler grant rejects an unrecognized permission key', async t => {
+  const ownerAddress = '0x1313131313131313131313131313131313131313' as const;
+  const { makePortfolioKit, vowTools } = makeTestSetup();
+  const { evmHandler } = makePortfolioKit({
+    portfolioId: 15,
+    sourceAccountId: `eip155:42161:${ownerAddress}`,
+  });
+
+  await t.throwsAsync(
+    vowTools.when(
+      evmHandler.grant('agoric1delegate', {
+        allocation: true,
+        allocationMaxWeights: true,
+      } as any),
+    ),
+    { message: /allocationMaxWeights/ },
+  );
+});
+
+test('evmHandler validates the portfolio before grant and feature arguments', async t => {
+  const { makePortfolioKit, vowTools } = makeTestSetup();
+  const { evmHandler } = makePortfolioKit({ portfolioId: 15 });
+
+  await t.throwsAsync(
+    vowTools.when(
+      evmHandler.grant('agoric1delegate', {
+        allocation: true,
+        unexpected: true,
+      } as any),
+    ),
+    { message: 'grant requires an EVM portfolio' },
+  );
+  await t.throwsAsync(
+    vowTools.when(
+      evmHandler.setAutoFeatures({
+        rebalance: true,
+        unexpected: true,
+      } as any),
+    ),
+    { message: 'setAutoFeatures requires an EVM portfolio' },
+  );
+});
+
+test('evmHandler grant allocates sequential agent ids', async t => {
+  const ownerAddress = '0x3434343434343434343434343434343434343434' as const;
+  const { makePortfolioKit, getCallLog, vowTools } = makeTestSetup();
+  const { evmHandler } = makePortfolioKit({
+    portfolioId: 18,
+    sourceAccountId: `eip155:42161:${ownerAddress}`,
+  });
+
+  await vowTools.when(
+    evmHandler.grant('agoric1delegatea', { allocation: true }),
+  );
+  await vowTools.when(
+    evmHandler.grant('agoric1delegateb', { allocation: true }),
+  );
+
+  const callLog = getCallLog();
+  t.is(callLog.length, 2);
+  t.is(callLog[0][3], 1);
+  t.is(callLog[1][3], 2);
+
+  await Promise.all([
+    vowTools.when(evmHandler.grant('agoric1delegatec', { allocation: true })),
+    vowTools.when(evmHandler.grant('agoric1delegated', { allocation: true })),
+  ]);
+
+  const callLogRaced = getCallLog();
+  t.is(callLogRaced.length, 4);
+  t.is(callLogRaced[2][3], 3);
+  t.is(callLogRaced[3][3], 4);
+});
+
+test('evmHandler grant returns the resulting agent id', async t => {
+  const ownerAddress = '0x5656565656565656565656565656565656565656' as const;
+  const { makePortfolioKit, vowTools } = makeTestSetup();
+  const { evmHandler } = makePortfolioKit({
+    portfolioId: 23,
+    sourceAccountId: `eip155:42161:${ownerAddress}`,
+  });
+
+  const result1 = await vowTools.when(
+    evmHandler.grant('agoric1delegate', { allocation: true }),
+  );
+  t.like(result1, { portfolioId: 23, policyVersion: 1, agentId: 1 });
+
+  const result2 = await vowTools.when(
+    evmHandler.grant('agoric1delegatetwo', { allocation: true }),
+  );
+  t.like(result2, { portfolioId: 23, policyVersion: 2, agentId: 2 });
+});
+
+test('rejected external lifecycle changes do not advance policyVersion', async t => {
+  const storage = makeFakeStorageKit('published', { sequence: true });
+  const { makePortfolioKit, getPortfolioStatus, vowTools } = makeTestSetup({
+    storage,
+  });
+  const { evmHandler, manager } = makePortfolioKit({
+    portfolioId: 25,
+    sourceAccountId: 'eip155:42161:0x7878787878787878787878787878787878787878',
+  });
+
+  const granted = await vowTools.when(
+    evmHandler.grant('agoric1delegate', { allocation: true }),
+  );
+
+  const assertRejectedWithoutPolicyChange = async (
+    attempt: () => Promise<unknown>,
+    message: RegExp,
+  ) => {
+    const before = await getPortfolioStatus!(25);
+    await t.throwsAsync(attempt(), { message });
+    const after = await getPortfolioStatus!(25);
+    t.is(after.policyVersion, before.policyVersion);
+  };
+
+  await assertRejectedWithoutPolicyChange(
+    () => vowTools.when(evmHandler.changePermissions(99, { allocation: true })),
+    /no delegation found for agent 99/,
+  );
+
+  await manager.setAutoFeatures({ rebalance: true });
+  await assertRejectedWithoutPolicyChange(
+    () => vowTools.when(evmHandler.changePermissions(2, { allocation: true })),
+    /planner delegation cannot be changed or revoked externally/,
+  );
+  await assertRejectedWithoutPolicyChange(
+    () => vowTools.when(evmHandler.revoke(2)),
+    /planner delegation cannot be changed or revoked externally/,
+  );
+
+  await vowTools.when(evmHandler.revoke(granted.agentId));
+  await assertRejectedWithoutPolicyChange(
+    () =>
+      vowTools.when(
+        evmHandler.changePermissions(granted.agentId, { allocation: true }),
+      ),
+    /delegation agent1 cannot be changed or revoked while .*revoked/,
+  );
+});
+
+test('delegation rebalance creates flow and calls executePlan', async t => {
+  const storage = makeFakeStorageKit('published', { sequence: true });
+  const { makePortfolioKit, getCallLog, getPortfolioStatus } = makeTestSetup({
+    storage,
+  });
+  const { manager } = makePortfolioKit({ portfolioId: 20 });
+
+  const { agentId } = await manager.grantDelegation('agoric1delegate', {
+    allocation: false,
+    rebalance: true,
+  });
+
+  t.is(agentId, 1);
+
+  const callLog = getCallLog();
+  t.is(callLog.length, 1);
+  t.is(callLog[0][0], 'deliverDelegation');
+
+  const [, client] = callLog[0] as [
+    'deliverDelegation',
+    ...Parameters<PortfolioKitDeps['deliverDelegation']>,
+  ];
+
+  t.is(
+    // grantDelegation bumped policyVersion to 1
+    client.rebalance({ syncState: { policyVersion: 1, rebalanceCount: 0 } }),
+    'flow1',
+  );
+  t.like(getCallLog()[1], ['executePlan', , {}, , undefined, { flowId: 1 }]);
+  t.like(await getPortfolioStatus!(20), {
+    flowsRunning: { flow1: { type: 'rebalance' } },
+  });
+});
+
+test('delegation rebalance rejects a current target outside its mandate', async t => {
+  const storage = makeFakeStorageKit('published', { sequence: true });
+  const { makePortfolioKit, getCallLog, getPortfolioStatus, vowTools } =
+    makeTestSetup({ storage });
+  const { manager } = makePortfolioKit({ portfolioId: 26 });
+
+  manager.setTargetAllocation({ Aave_Base: 60n, Compound_Arbitrum: 40n });
+  await manager.grantDelegation('agoric1delegate', {
+    allocation: { maxWeightBps: 5_000n },
+    rebalance: true,
+  });
+  const [, client] = getCallLog()[0] as [
+    'deliverDelegation',
+    ...Parameters<PortfolioKitDeps['deliverDelegation']>,
+  ];
+
+  t.is(
+    client.rebalance({ syncState: { policyVersion: 2, rebalanceCount: 0 } }),
+    'flow1',
+  );
+  const startedFlow = getCallLog()[1][5] as {
+    stepsP: Parameters<typeof vowTools.when>[0];
+  };
+  await t.throwsAsync(vowTools.when(startedFlow.stepsP), {
+    message: /mandate\.maxWeight:"Aave_Base"/,
+  });
+  t.like(await getPortfolioStatus!(26), {
+    flowsRunning: { flow1: { type: 'rebalance', awaitingSteps: false } },
+  });
+});
+
+test('allocation delegation cannot use rebalance', async t => {
+  const { makePortfolioKit, getCallLog } = makeTestSetup();
+  const { manager } = makePortfolioKit({ portfolioId: 21 });
+
+  const { agentId } = await manager.grantDelegation('agoric1delegate', {
+    allocation: true,
+  });
+
+  t.is(agentId, 1);
+
+  const callLog = getCallLog();
+  t.is(callLog.length, 1);
+  t.is(callLog[0][0], 'deliverDelegation');
+
+  const [, client] = callLog[0] as [
+    'deliverDelegation',
+    ...Parameters<PortfolioKitDeps['deliverDelegation']>,
+  ];
+
+  t.throws(
+    () =>
+      client.rebalance({ syncState: { policyVersion: 0, rebalanceCount: 0 } }),
+    {
+      message:
+        /delegation agent1 does not have required permission "rebalance"/,
+    },
+  );
+  t.is(getCallLog().length, 1, 'rebalance denial does not start a flow');
+});
+
+test('revoked delegation client is no longer usable', async t => {
+  const ownerAddress = '0x4545454545454545454545454545454545454545' as const;
+  const storage = makeFakeStorageKit('published', { sequence: true });
+  const { makePortfolioKit, getCallLog, getPortfolioAgents, vowTools } =
+    makeTestSetup({
+      storage,
+    });
+  const { evmHandler, manager } = makePortfolioKit({
+    portfolioId: 19,
+    sourceAccountId: `eip155:42161:${ownerAddress}`,
+  });
+
+  manager.setTargetAllocation({ USDN: 100n });
+  await vowTools.when(
+    evmHandler.grant('agoric1delegate', { allocation: true }),
+  );
+
+  const callLog = getCallLog();
+  t.is(callLog.length, 1);
+  t.is(callLog[0][0], 'deliverDelegation');
+  const [, client, , agentId] = callLog[0] as [
+    'deliverDelegation',
+    ...Parameters<PortfolioKitDeps['deliverDelegation']>,
+  ];
+
+  t.true(client.getReader().isActive());
+  t.like(await getPortfolioAgents!(19), {
+    agent1: { state: 'active' },
+  });
+
+  manager.revokeDelegation(agentId);
+
+  t.false(client.getReader().isActive());
+  t.like(await getPortfolioAgents!(19), {
+    agent1: { state: 'revoked' },
+  });
+  t.throws(
+    () =>
+      client.setTargetAllocation({
+        targetAllocation: { USDN: 100n },
+        syncState: { policyVersion: 1, rebalanceCount: 0 },
+      }),
+    {
+      message: /delegation client is not active for agent1/,
+    },
+  );
+});
+
+test('setAutoFeatures grants, updates, and regrants planner delegation and publishes status', async t => {
+  const storage = makeFakeStorageKit('published', { sequence: true });
+  const {
+    makePortfolioKit,
+    getCallLog,
+    getPortfolioStatus,
+    getPortfolioAgents,
+  } = makeTestSetup({
+    storage,
+  });
+
+  const { manager } = makePortfolioKit({ portfolioId: 22 });
+
+  await manager.setAutoFeatures({ rebalance: false });
+  t.is(
+    getCallLog().length,
+    0,
+    'no planner delegation is granted without permissions',
+  );
+  t.like(await getPortfolioStatus!(22), {
+    enabledAutoFeatures: { rebalance: false },
+  });
+
+  await manager.setAutoFeatures({ rebalance: true });
+  t.like(getCallLog(), [
+    ['deliverDelegation', , 22, 1, PortfolioPlannerAgent, { rebalance: true }],
+  ]);
+  t.like(await getPortfolioStatus!(22), {
+    enabledAutoFeatures: { rebalance: true },
+  });
+  t.like(await getPortfolioAgents!(22), {
+    agent1: {
+      grantee: PortfolioPlannerAgent,
+      permissions: { rebalance: true },
+      state: 'active',
+    },
+  });
+  const [, client] = getCallLog()[0] as [
+    'deliverDelegation',
+    ...Parameters<PortfolioKitDeps['deliverDelegation']>,
+  ];
+
+  t.is(
+    // the two setAutoFeatures calls above each bumped policyVersion once
+    client.rebalance({ syncState: { policyVersion: 2, rebalanceCount: 0 } }),
+    'flow1',
+  );
+  t.is(getCallLog().length, 2);
+  t.like(getCallLog(), [
+    ['deliverDelegation'],
+    ['executePlan', , {}, , undefined, { flowId: 1 }],
+  ]);
+  t.like(await getPortfolioStatus!(22), {
+    flowsRunning: { flow1: { type: 'rebalance' } },
+  });
+
+  await manager.setAutoFeatures({ rebalance: false });
+  t.is(getCallLog().length, 2, 'active planner delegation is updated in place');
+  t.like(await getPortfolioStatus!(22), {
+    enabledAutoFeatures: { rebalance: false },
+  });
+  t.like(await getPortfolioAgents!(22), {
+    agent1: {
+      grantee: PortfolioPlannerAgent,
+      permissions: { rebalance: false },
+      state: 'active',
+    },
+  });
+  t.throws(
+    () =>
+      client.rebalance({ syncState: { policyVersion: 1, rebalanceCount: 0 } }),
+    {
+      message:
+        /delegation agent1 does not have required permission "rebalance"/,
+    },
+  );
+
+  manager.revokeDelegation(1);
+
+  await manager.setAutoFeatures({ rebalance: false });
+  t.is(
+    getCallLog().length,
+    2,
+    'revoked planner delegation is not regranted without permissions',
+  );
+  t.like(await getPortfolioStatus!(22), {
+    enabledAutoFeatures: { rebalance: false },
+  });
+  t.like(await getPortfolioAgents!(22), {
+    agent1: {
+      grantee: PortfolioPlannerAgent,
+      permissions: { rebalance: false },
+      state: 'revoked',
+    },
+  });
+
+  await manager.setAutoFeatures({ rebalance: true });
+  t.is(getCallLog().length, 3);
+  t.like(getCallLog(), [
+    ['deliverDelegation'],
+    ['executePlan'],
+    ['deliverDelegation', , 22, 2, PortfolioPlannerAgent, { rebalance: true }],
+  ]);
+  t.like(await getPortfolioStatus!(22), {
+    enabledAutoFeatures: { rebalance: true },
+  });
+  t.like(await getPortfolioAgents!(22), {
+    agent1: {
+      grantee: PortfolioPlannerAgent,
+      permissions: { rebalance: false },
+      state: 'revoked',
+    },
+    agent2: {
+      grantee: PortfolioPlannerAgent,
+      permissions: { rebalance: true },
+      state: 'active',
+    },
+  });
+});
+
+test('setAutoFeatures grants planner delegation for claimRewards alone', async t => {
+  const storage = makeFakeStorageKit('published', { sequence: true });
+  const {
+    makePortfolioKit,
+    getCallLog,
+    getPortfolioStatus,
+    getPortfolioAgents,
+  } = makeTestSetup({
+    storage,
+  });
+
+  const { manager } = makePortfolioKit({ portfolioId: 23 });
+
+  await manager.setAutoFeatures({ claimRewards: true });
+  t.like(getCallLog(), [
+    [
+      'deliverDelegation',
+      ,
+      23,
+      1,
+      PortfolioPlannerAgent,
+      { rebalance: false, claimRewards: true },
+    ],
+  ]);
+  t.like(await getPortfolioStatus!(23), {
+    enabledAutoFeatures: { claimRewards: true },
+  });
+  t.like(await getPortfolioAgents!(23), {
+    agent1: {
+      grantee: PortfolioPlannerAgent,
+      permissions: { rebalance: false, claimRewards: true },
+      state: 'active',
+    },
+  });
+
+  await manager.setAutoFeatures({ claimRewards: false });
+  t.is(getCallLog().length, 1, 'active planner delegation is updated in place');
+  t.like(await getPortfolioAgents!(23), {
+    agent1: {
+      grantee: PortfolioPlannerAgent,
+      permissions: { rebalance: false, claimRewards: false },
+      state: 'active',
+    },
+  });
+});
+
+test('setAutoFeatures omitting a feature leaves it at its current setting', async t => {
+  const storage = makeFakeStorageKit('published', { sequence: true });
+  const { makePortfolioKit, getPortfolioStatus, getPortfolioAgents } =
+    makeTestSetup({
+      storage,
+    });
+
+  const { manager } = makePortfolioKit({ portfolioId: 25 });
+
+  await manager.setAutoFeatures({ rebalance: true });
+  t.like(await getPortfolioStatus!(25), {
+    enabledAutoFeatures: { rebalance: true },
+  });
+
+  // Enabling claimRewards alone (omitting rebalance) must not disable the
+  // already-enabled rebalance feature/permission.
+  await manager.setAutoFeatures({ claimRewards: true });
+  t.like(await getPortfolioStatus!(25), {
+    enabledAutoFeatures: { rebalance: true, claimRewards: true },
+  });
+  t.like(await getPortfolioAgents!(25), {
+    agent1: {
+      grantee: PortfolioPlannerAgent,
+      permissions: { rebalance: true, claimRewards: true },
+      state: 'active',
+    },
+  });
+
+  // Symmetrically, disabling rebalance alone (omitting claimRewards) must
+  // not disable the already-enabled claimRewards feature/permission.
+  await manager.setAutoFeatures({ rebalance: false });
+  t.like(await getPortfolioStatus!(25), {
+    enabledAutoFeatures: { rebalance: false, claimRewards: true },
+  });
+  t.like(await getPortfolioAgents!(25), {
+    agent1: {
+      grantee: PortfolioPlannerAgent,
+      permissions: { rebalance: false, claimRewards: true },
+      state: 'active',
+    },
+  });
+});
+
+test('evmHandler setAutoFeatures returns the resulting auto-features settings', async t => {
+  const ownerAddress = '0x6767676767676767676767676767676767676767' as const;
+  const { makePortfolioKit, vowTools } = makeTestSetup();
+  const { evmHandler } = makePortfolioKit({
+    portfolioId: 24,
+    sourceAccountId: `eip155:42161:${ownerAddress}`,
+  });
+
+  const result1 = await vowTools.when(
+    evmHandler.setAutoFeatures({ rebalance: true }),
+  );
+  t.deepEqual(result1, {
+    portfolioId: 24,
+    policyVersion: 1,
+    enabledAutoFeatures: { rebalance: true },
+  });
+
+  const result2 = await vowTools.when(
+    evmHandler.setAutoFeatures({ rebalance: false }),
+  );
+  t.deepEqual(result2, {
+    portfolioId: 24,
+    policyVersion: 2,
+    enabledAutoFeatures: { rebalance: false },
+  });
+});
+
+test('evmHandler setAutoFeatures rejects an unrecognized feature key', async t => {
+  const ownerAddress = '0x6868686868686868686868686868686868686868' as const;
+  const { makePortfolioKit, vowTools } = makeTestSetup();
+  const { evmHandler } = makePortfolioKit({
+    portfolioId: 25,
+    sourceAccountId: `eip155:42161:${ownerAddress}`,
+  });
+
+  await t.throwsAsync(
+    vowTools.when(
+      evmHandler.setAutoFeatures({
+        rebalance: true,
+        autoCompound: true,
+      } as any),
+    ),
+    { message: /autoCompound/ },
+  );
+});
+
+test('awaitingSteps is published in flowsRunning and reflects resolution state', async t => {
+  const storage = makeFakeStorageKit('published', { sequence: true });
+  const { makePortfolioKit, getPortfolioStatus, vowTools } = makeTestSetup({
+    storage,
+  });
+  const { manager, planner } = makePortfolioKit({ portfolioId: 1 });
+
+  const amount = { brand: USDC, value: 100n };
+  const steps = [{ src: '@agoric' as const, dest: '@noble' as const, amount }];
+
+  // Flow started without pre-resolved steps: plan is pending
+  const { flowId } = manager.startFlow({ type: 'withdraw', amount });
+
+  {
+    const { flowsRunning = {} } = await getPortfolioStatus!(1);
+    t.is(Object.keys(flowsRunning).length, 1, 'one flow running');
+    t.is(
+      flowsRunning[`flow${flowId}`].awaitingSteps,
+      true,
+      'awaitingSteps is true before resolveFlowPlan',
+    );
+  }
+
+  // resolveFlowPlan publishes status immediately
+  planner.resolveFlowPlan(flowId, steps);
+
+  {
+    const { flowsRunning = {} } = await getPortfolioStatus!(1);
+    t.is(
+      flowsRunning[`flow${flowId}`].awaitingSteps,
+      false,
+      'awaitingSteps is false after resolveFlowPlan',
+    );
+  }
+
+  // Flow started with pre-resolved steps: awaitingSteps is false immediately
+  const { flowId: flowId2 } = manager.startFlow(
+    { type: 'withdraw', amount },
+    steps,
+  );
+
+  {
+    const { flowsRunning = {} } = await getPortfolioStatus!(1);
+    t.is(
+      flowsRunning[`flow${flowId2}`].awaitingSteps,
+      false,
+      'awaitingSteps is false immediately when steps are provided at startFlow',
+    );
+  }
+
+  // rejectFlowPlan also publishes status immediately
+  const { flowId: flowId3, stepsP } = manager.startFlow({
+    type: 'rebalance',
+    initiatingOperation: {
+      type: 'setTargetAllocation',
+      targetAllocation: { USDN: 100n },
+      status: 'pending',
+    },
+  });
+
+  {
+    const { flowsRunning = {} } = await getPortfolioStatus!(1);
+    t.is(
+      flowsRunning[`flow${flowId3}`].awaitingSteps,
+      true,
+      'awaitingSteps is true before rejectFlowPlan',
+    );
+  }
+
+  planner.rejectFlowPlan(flowId3, 'insufficient funds');
+
+  {
+    const { flowsRunning = {} } = await getPortfolioStatus!(1);
+    t.is(
+      flowsRunning[`flow${flowId3}`].awaitingSteps,
+      false,
+      'awaitingSteps is false after rejectFlowPlan',
+    );
+    t.like(flowsRunning[`flow${flowId3}`], {
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { USDN: 100n },
+        status: 'error',
+        error: 'insufficient funds',
+      },
+    });
+  }
+
+  await t.throwsAsync(vowTools.when(stepsP), { message: 'insufficient funds' });
 });

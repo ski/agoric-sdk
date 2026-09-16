@@ -3,6 +3,13 @@ import { test } from '@agoric/zoe/tools/prepare-test-env-ava.js';
 
 import { AmountMath, makeIssuerKit } from '@agoric/ertp';
 import {
+  type PortfolioAgentStatus,
+  type PortfolioPermissions,
+  type PortfolioPermissionsExt,
+  PortfolioPermissionsExtShape,
+  PortfolioPermissionsShape,
+} from '@agoric/portfolio-api';
+import {
   TxStatus,
   TxType,
   type PublishedTx,
@@ -17,6 +24,7 @@ import {
   FlowStepsShape,
   makeProposalShapes,
   PoolKeyShapeExt,
+  PortfolioAgentStatusShape,
   PortfolioStatusShapeExt,
   PositionStatusShape,
   TargetAllocationShape,
@@ -129,6 +137,43 @@ test('offerArgs can carry usdnOut', t => {
   t.notThrows(() => mustMatch(specimen, shapes.rebalance));
 });
 
+test('offerArgs can carry 1inch swap params', t => {
+  const shapes = makeOfferArgsShapes(USDC);
+  const amount = usdc(200n);
+  const specimen = harden({
+    flow: [
+      {
+        src: '@Avalanche',
+        dest: '@Avalanche',
+        amount,
+        swap: {
+          provider: '1inch',
+          tokenIn: '0x0000000000000000000000000000000000000abc',
+          amountIn: 5_000_000n,
+          flags: 0n,
+          executor: '0x2222222222222222222222222222222222222222',
+          srcReceiver: '0x3333333333333333333333333333333333333333',
+          data: '0xdeadbeef',
+        },
+      },
+    ],
+  });
+  t.notThrows(() => mustMatch(specimen, shapes.rebalance));
+
+  const withTokenOut = harden({
+    flow: [
+      {
+        ...specimen.flow[0],
+        swap: {
+          ...specimen.flow[0].swap,
+          tokenOut: '0xCaC7Ffa82c0f43EBB0FC11FCd32123EcA46626cf',
+        },
+      },
+    ],
+  });
+  t.notThrows(() => mustMatch(withTokenOut, shapes.rebalance));
+});
+
 test('movementDescShape allows unknown additional properties', t => {
   const shapes = makeOfferArgsShapes(USDC);
   const { movementDescShape } = shapes;
@@ -171,6 +216,98 @@ test('PoolKeyExt shapes accept future pool keys', t => {
   });
 
   t.notThrows(() => mustMatch(statusWithFutureKeys, PortfolioStatusShapeExt));
+});
+
+test('PortfolioPermissionsShape', t => {
+  const passCases = harden({
+    empty: {},
+    allocationOnly: {
+      allocation: true,
+    },
+    rebalanceOnly: {
+      rebalance: true,
+    },
+  } satisfies Record<string, PortfolioPermissions>);
+  const failCases = harden({
+    futurePermission: {
+      allocation: true,
+      futurePermission: false,
+    },
+    futureObject: {
+      future: { size: 1 },
+    },
+  }) satisfies Record<string, PortfolioPermissionsExt>;
+
+  t.log('good:', Object.keys(passCases).join(', '));
+  t.log('bad:', Object.keys(failCases).join(', '));
+  for (const [name, specimen] of Object.entries(passCases)) {
+    t.notThrows(() => mustMatch(specimen, PortfolioPermissionsShape), name);
+  }
+  for (const [name, specimen] of Object.entries(failCases)) {
+    t.false(matches(specimen, PortfolioPermissionsShape), name);
+  }
+});
+
+test('PortfolioPermissionsExtShape', t => {
+  const passCases = harden({
+    empty: {},
+    futurePermission: {
+      allocation: true,
+      futurePermission: false,
+    },
+    futureObject: {
+      future: { size: 1 },
+    },
+  }) satisfies Record<string, PortfolioPermissionsExt>;
+  const failCases = harden({});
+
+  t.log('good:', Object.keys(passCases).join(', '));
+  t.log('bad:', Object.keys(failCases).join(', '));
+  for (const [name, specimen] of Object.entries(passCases)) {
+    t.notThrows(() => mustMatch(specimen, PortfolioPermissionsExtShape), name);
+  }
+  for (const [name, specimen] of Object.entries(failCases)) {
+    t.false(matches(specimen, PortfolioPermissionsExtShape), name);
+  }
+});
+
+test('PortfolioAgentStatusShape allows upgraded permission bags', t => {
+  const passCases = harden({
+    futurePermission: {
+      grantee: 'agoric1test',
+      permissions: { futurePermission: true },
+      state: 'active',
+      updatedAtPolicyVersion: 0,
+    },
+  } satisfies Record<string, PortfolioAgentStatus>);
+  const failCases = harden({});
+
+  t.log('good:', Object.keys(passCases).join(', '));
+  t.log('bad:', Object.keys(failCases).join(', '));
+  for (const [name, specimen] of Object.entries(passCases)) {
+    t.notThrows(() => mustMatch(specimen, PortfolioAgentStatusShape), name);
+  }
+  for (const [name, specimen] of Object.entries(failCases)) {
+    t.false(matches(specimen, PortfolioAgentStatusShape), name);
+  }
+});
+
+test('portfolio agent status shape allows future top-level fields', t => {
+  t.notThrows(
+    () =>
+      mustMatch(
+        harden({
+          grantee: 'agoric1test',
+          permissions: { allocation: true },
+          state: 'active',
+          updatedAtPolicyVersion: 1,
+          expiresAt: 1234567890,
+          revokedBy: 'agoric1admin',
+        }),
+        PortfolioAgentStatusShape,
+      ),
+    'agent status should allow additional top-level fields',
+  );
 });
 
 test('numeric position references are rejected', t => {
@@ -218,6 +355,11 @@ test('vstorage flow type matches shape', t => {
       where: '@Arbitrum',
       type: 'deposit',
       amount,
+    },
+    rebalanceWithAgent: {
+      state: 'done',
+      type: 'rebalance',
+      agent: 'agent1',
     },
   });
 
@@ -346,6 +488,49 @@ test('vstorage flow detail type matches shape', t => {
       amount: usdc(1n),
       toChain: 'noble',
     },
+    rebalanceWithAgent: {
+      type: 'rebalance',
+      agent: 'agent1',
+    },
+    rebalanceWithPendingInitiatingOperation: {
+      type: 'rebalance',
+      agent: 'agent1',
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'pending',
+      },
+    },
+    rebalanceWithOkInitiatingOperation: {
+      type: 'rebalance',
+      agent: 'agent1',
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'ok',
+        result: { policyVersion: 3 },
+      },
+    },
+    rebalanceWithErrorInitiatingOperation: {
+      type: 'rebalance',
+      agent: 'agent1',
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'error',
+        error: 'mandate rejected',
+      },
+    },
+    depositWithOkOpenPortfolioInitiatingOperation: {
+      type: 'deposit',
+      amount: usdc(1n),
+      initiatingOperation: {
+        type: 'openPortfolio',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'ok',
+        result: { policyVersion: 1 },
+      },
+    },
   });
 
   const failCases = harden({
@@ -358,6 +543,79 @@ test('vstorage flow detail type matches shape', t => {
       type: 'withdraw',
       amount: usdc(1n),
       toChain: 123,
+    },
+    initiatingOperationOkMissingResult: {
+      type: 'rebalance',
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'ok',
+      },
+    },
+    initiatingOperationErrorMissingError: {
+      type: 'rebalance',
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'error',
+      },
+    },
+    depositWithSetTargetAllocationInitiatingOperation: {
+      type: 'deposit',
+      amount: usdc(1n),
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'ok',
+        result: { policyVersion: 1 },
+      },
+    },
+    rebalanceWithOpenPortfolioInitiatingOperation: {
+      type: 'rebalance',
+      initiatingOperation: {
+        type: 'openPortfolio',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'ok',
+        result: { policyVersion: 1 },
+      },
+    },
+    initiatingOperationPendingWithResult: {
+      type: 'rebalance',
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'pending',
+        result: { policyVersion: 1 },
+      },
+    },
+    initiatingOperationOkWithError: {
+      type: 'rebalance',
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'ok',
+        result: { policyVersion: 1 },
+        error: 'unexpected',
+      },
+    },
+    withdrawWithInitiatingOperation: {
+      type: 'withdraw',
+      amount: usdc(1n),
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'ok',
+        result: { policyVersion: 1 },
+      },
+    },
+    claimRewardsWithInitiatingOperation: {
+      type: 'claimRewards',
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'ok',
+        result: { policyVersion: 1 },
+      },
     },
   });
 

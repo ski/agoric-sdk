@@ -10,22 +10,21 @@
  * name but with some effort this could be parametrizable
  */
 
-import type {
-  Address,
-  TypedData,
-  TypedDataDomain,
-  TypedDataToPrimitiveTypes,
-} from 'abitype';
+import type { Address, TypedData, TypedDataDomain } from 'abitype';
 import type { TypedDataDefinition } from 'viem';
-import type { TypedDataParameter } from '@agoric/orchestration/src/utils/abitype.js';
+import type {
+  TypedDataParameter,
+  TypedDataToStructType,
+} from '@agoric/orchestration/src/utils/abitype.js';
 import {
   type Witness,
   type getPermitWitnessTransferFromData,
   type getPermitBatchWitnessTransferFromData,
   makeWitness,
   TokenPermissionsComponents,
-} from '@agoric/orchestration/src/utils/permit2.js';
+} from '@agoric/orchestration/src/utils/permit2.ts';
 import { sameEvmAddress } from '@agoric/orchestration/src/utils/address.js';
+import { normalizeAndValidateEIP712Data } from '@agoric/orchestration/src/utils/viem-utils/eip712-normalize.ts';
 
 const YMAX_DOMAIN_NAME = 'Ymax';
 const YMAX_DOMAIN_VERSION = '1';
@@ -70,7 +69,44 @@ const PortfolioStandaloneTypeParams = [
  * The set of portfolio operations supported by EVM Wallets, and their associated params
  */
 const OperationTypes = {
-  OpenPortfolio: [{ name: 'allocations', type: 'Allocation[]' }],
+  /**
+   * Open a portfolio, optionally in the same signed message enabling
+   * auto-features and/or granting portfolio permissions to an automation
+   * agent's Agoric address, now that `features`/`grantee` can be marked
+   * `optional` in the EIP-712 type definition. This is the preferred,
+   * general form of the former separate {@link OpenPortfolioWithAutoFeatures}
+   * / {@link OpenPortfolioWithGrant} operations, which remain supported as
+   * distinct operation types for backward compatibility with existing
+   * clients/messages, but should not be needed for new callers. Granting
+   * delivers the delegation to `grantee.address`, exactly as a standalone
+   * {@link Grant} would; enabling auto-features behaves exactly as a
+   * standalone {@link SetAutoFeatures} would.
+   *
+   * - allocations: initial target allocation across instruments
+   * - features: auto-features to enable on open, if any
+   * - grantee: delegation recipient and encoded portfolio permissions, if any
+   */
+  OpenPortfolio: [
+    { name: 'allocations', type: 'Allocation[]' },
+    { name: 'features', type: 'PortfolioAutoFeatures', optional: true },
+    { name: 'grantee', type: 'DelegationGrantee', optional: true },
+  ],
+  /**
+   * @deprecated prefer {@link OpenPortfolio} with its optional `features`
+   * field. Kept as a distinct operation type for backward compatibility.
+   */
+  OpenPortfolioWithAutoFeatures: [
+    { name: 'allocations', type: 'Allocation[]' },
+    { name: 'features', type: 'PortfolioAutoFeatures' },
+  ],
+  /**
+   * @deprecated prefer {@link OpenPortfolio} with its optional `grantee`
+   * field. Kept as a distinct operation type for backward compatibility.
+   */
+  OpenPortfolioWithGrant: [
+    { name: 'allocations', type: 'Allocation[]' },
+    { name: 'grantee', type: 'DelegationGrantee' },
+  ],
   Rebalance: [PortfolioIdParam],
   SetTargetAllocation: [
     { name: 'allocations', type: 'Allocation[]' },
@@ -84,7 +120,45 @@ const OperationTypes = {
    * - token: ERC-20 token contract address (must be USDC contract on the destination chain)
    */
   Withdraw: [{ name: 'withdraw', type: 'Asset' }, PortfolioIdParam],
-} as const satisfies TypedData;
+  /**
+   * Grant portfolio permissions on a portfolio to another Agoric address
+   * (e.g. an automation agent). The contract delivers an invitation whose
+   * redeemed result can be saved in the grantee's wallet store and used via
+   * wallet invocation.
+   *
+   * - accountHolder: bech32 Agoric address that will receive the invitation
+   * - permissions: encoded portfolio permissions (see PortfolioPermissions)
+   */
+  Grant: [
+    { name: 'accountHolder', type: 'string' },
+    { name: 'permissions', type: 'PortfolioPermissions' },
+    PortfolioIdParam,
+  ],
+  /** Atomically replace an external delegation's complete permissions. */
+  ChangePermissions: [
+    { name: 'agentId', type: 'uint256' },
+    { name: 'permissions', type: 'PortfolioPermissions' },
+    PortfolioIdParam,
+  ],
+  /** Irreversibly revoke an external delegation. */
+  Revoke: [{ name: 'agentId', type: 'uint256' }, PortfolioIdParam],
+  /**
+   * Update which auto-features are enabled for a portfolio. The contract will
+   * generate a permissioned delegation as necessary and deliver it to the planner.
+   */
+  SetAutoFeatures: [
+    { name: 'features', type: 'PortfolioAutoFeatures' },
+    PortfolioIdParam,
+  ],
+  // `satisfies Record<string, readonly TypedDataParameter[]>` rather than
+  // abitype's own `TypedData` (whose `TypedDataParameter` is strictly
+  // `{name, type}`) so struct fields here can carry the repo-local `optional`
+  // marker without tripping excess-property checks on this literal. Downstream
+  // consumption (e.g. `satisfies TypedData` on values derived from `typeof
+  // OperationTypes`) is unaffected: those check a type reference structurally,
+  // and an extra optional `optional?` property doesn't break assignability to
+  // abitype's `TypedData`.
+} as const satisfies Record<string, readonly TypedDataParameter[]>;
 type OperationTypes = typeof OperationTypes;
 export type OperationTypeNames = keyof OperationTypes;
 
@@ -94,7 +168,28 @@ const OperationSubTypes = {
     { name: 'portion', type: 'uint256' },
   ],
   Asset: TokenPermissionsComponents,
-} as const satisfies TypedData;
+  /** @see {@link PortfolioPermissions} */
+  PortfolioPermissions: [
+    { name: 'allocation', type: 'bool', optional: true },
+    { name: 'maxWeightBps', type: 'uint256', optional: true },
+    { name: 'minVaultTvlUsd', type: 'uint256', optional: true },
+    { name: 'maxVaultShareBps', type: 'uint256', optional: true },
+  ],
+  DelegationGrantee: [
+    { name: 'address', type: 'string' },
+    { name: 'permissions', type: 'PortfolioPermissions' },
+  ],
+  /**
+   * @see {@link PortfolioAutoFeatures}
+   *
+   * Both fields are `optional` so a `SetAutoFeatures` message can flip a
+   * single feature while leaving the other at its current on-chain value.
+   */
+  PortfolioAutoFeatures: [
+    { name: 'rebalance', type: 'bool', optional: true },
+    { name: 'claimRewards', type: 'bool', optional: true },
+  ],
+} as const satisfies Record<string, readonly TypedDataParameter[]>;
 
 /**
  * Target allocation for portfolio positions.
@@ -105,15 +200,26 @@ const OperationSubTypes = {
  * - [{instrument: 'A', portion: 60}, {instrument: 'B', portion: 40}] => 60:40 ratio
  * - [{instrument: 'A', portion: 6}, {instrument: 'B', portion: 4}] => 6:4 ratio (same as 60:40)
  */
-export type TargetAllocation = TypedDataToPrimitiveTypes<
-  typeof OperationSubTypes
->['Allocation'];
+export type TargetAllocation = TypedDataToStructType<
+  typeof OperationSubTypes,
+  'Allocation'
+>;
 type YmaxOperationTypesWithSubTypes<
   T extends string,
   P extends readonly TypedDataParameter[],
 > = {
   [K in T]: P;
 } & typeof OperationSubTypes;
+
+export type PortfolioPermissionsEIP712 = TypedDataToStructType<
+  typeof OperationSubTypes,
+  'PortfolioPermissions'
+>;
+
+export type PortfolioAutoFeaturesEIP712 = TypedDataToStructType<
+  typeof OperationSubTypes,
+  'PortfolioAutoFeatures'
+>;
 
 /**
  * In the wrapped case, the domain is fixed by permit2, so we can't choose name/version there.
@@ -174,13 +280,16 @@ type YmaxStandaloneTypes<T extends OperationTypeNames = OperationTypeNames> =
     };
 
 export type YmaxOperationType<T extends OperationTypeNames> =
-  TypedDataToPrimitiveTypes<OperationTypes & typeof OperationSubTypes>[T];
+  TypedDataToStructType<OperationTypes & typeof OperationSubTypes, T>;
 
-type YmaxWitnessData<T extends OperationTypeNames> = TypedDataToPrimitiveTypes<
-  YmaxWitnessTypes<T>
->[YmaxWitnessTypeParam<T>['type']];
-type YmaxStandaloneData<T extends OperationTypeNames> =
-  TypedDataToPrimitiveTypes<YmaxStandaloneTypes<T>>[T];
+type YmaxWitnessData<T extends OperationTypeNames> = TypedDataToStructType<
+  YmaxWitnessTypes<T>,
+  YmaxWitnessTypeParam<T>['type']
+>;
+type YmaxStandaloneData<T extends OperationTypeNames> = TypedDataToStructType<
+  YmaxStandaloneTypes<T>,
+  T
+>;
 
 const getYmaxOperationAndSubTypes = <
   T extends string,
@@ -200,15 +309,21 @@ const getYmaxWitnessTypes = <T extends OperationTypeNames>(operation: T) =>
     ...SharedPortfolioTypeParams,
   ]) as YmaxWitnessTypes<T> satisfies TypedData;
 
-const getYmaxStandaloneTypes = <T extends OperationTypeNames>(operation: T) =>
-  ({
+const getYmaxStandaloneTypes = <T extends OperationTypeNames>(
+  operation: T,
+): YmaxStandaloneTypes<T> => {
+  const types = {
     EIP712Domain: StandaloneDomainTypeParams,
     ...getYmaxOperationAndSubTypes(operation, [
       ...OperationTypes[operation],
       ...SharedPortfolioTypeParams,
       ...PortfolioStandaloneTypeParams,
     ]),
-  }) as YmaxStandaloneTypes<T> satisfies TypedData;
+  };
+  // TypeScript cannot preserve the mapped tuple relationship for
+  // `OperationTypes[operation]` through the spreads above.
+  return types as YmaxStandaloneTypes<T> satisfies TypedData;
+};
 
 export const getYmaxOperationTypes = <T extends OperationTypeNames>(
   operation: T,
@@ -220,12 +335,24 @@ export const getYmaxOperationTypes = <T extends OperationTypeNames>(
 export const getYmaxWitness = <T extends OperationTypeNames>(
   operation: T,
   data: NoInfer<YmaxWitnessData<T>>,
-): Witness<YmaxWitnessTypes<T>, YmaxWitnessTypeParam<T>> =>
-  makeWitness<YmaxWitnessTypes<T>, YmaxWitnessTypeParam<T>>(
-    data,
-    getYmaxWitnessTypes(operation),
-    getYmaxWitnessTypeParam(operation),
+): Witness<YmaxWitnessTypes<T>, YmaxWitnessTypeParam<T>> => {
+  const witnessTypeParam = getYmaxWitnessTypeParam(operation);
+  // Normalize away unused `optional` fields (and their now-unreferenced
+  // types) so that e.g. omitting `grantee`/`features` on `OpenPortfolio`
+  // produces a `types`/`message` pair that real EIP-712 hashing can encode.
+  // This is the authoring side, not adversarial input, so extra fields are
+  // dropped rather than rejected.
+  const { message, types } = normalizeAndValidateEIP712Data({
+    message: data as Record<string, unknown>,
+    types: getYmaxWitnessTypes(operation),
+    primaryType: witnessTypeParam.type,
+  });
+  return makeWitness<YmaxWitnessTypes<T>, YmaxWitnessTypeParam<T>>(
+    message as YmaxWitnessData<T>,
+    types as YmaxWitnessTypes<T>,
+    witnessTypeParam,
   );
+};
 
 export const getYmaxStandaloneDomain = (
   chainId: bigint | number,
@@ -244,13 +371,22 @@ export const getYmaxStandaloneOperationData = <T extends OperationTypeNames>(
 ): TypedDataDefinition<YmaxStandaloneTypes<T>, T, T> & {
   domain: YmaxFullDomain;
 } => {
-  const types = getYmaxStandaloneTypes(operation);
+  // Normalize away unused `optional` fields (and their now-unreferenced
+  // types) so that e.g. omitting unchanged `features` on `SetAutoFeatures`
+  // produces a `types`/`message` pair that real EIP-712 hashing can encode.
+  // This is the authoring side, not adversarial input, so extra fields are
+  // dropped rather than rejected.
+  const { message, types } = normalizeAndValidateEIP712Data({
+    message: data as Record<string, unknown>,
+    types: getYmaxStandaloneTypes(operation),
+    primaryType: operation,
+  });
 
   return {
     domain: getYmaxStandaloneDomain(chainId, verifyingContract),
     types,
     primaryType: operation,
-    message: data as TypedDataToPrimitiveTypes<YmaxStandaloneTypes<T>>[T],
+    message: message as TypedDataToStructType<YmaxStandaloneTypes<T>, T>,
   } as TypedDataDefinition<YmaxStandaloneTypes<T>, T, T> & {
     domain: YmaxFullDomain;
   };
@@ -299,36 +435,38 @@ export function validateYmaxDomain(
     | Partial<Record<number | string, Address>>
     | undefined,
 ): asserts domain is YmaxFullDomain {
-  const baseDomain = domain;
-  validateYmaxDomainBase(baseDomain);
+  // Destructure before narrowing `domain` below, so `chainId`/`verifyingContract`
+  // remain accessible as independent bindings afterward.
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  const { name, version, chainId, verifyingContract, ...extra } = domain;
+  validateYmaxDomainBase(domain);
 
-  if (
-    typeof domain.chainId !== 'bigint' ||
-    domain.verifyingContract === undefined
-  ) {
+  if (typeof chainId !== 'bigint' || verifyingContract === undefined) {
     throw new Error(`Ymax domain must include chain ID and verifying contract`);
   }
 
   if (validContractAddresses) {
-    const chainIdStr = String(domain.chainId);
+    const chainIdStr = String(chainId);
 
     if (!(chainIdStr in validContractAddresses)) {
-      throw new Error(`Unknown chain ID in Ymax domain: ${domain.chainId}`);
+      throw new Error(`Unknown chain ID in Ymax domain: ${chainId}`);
     }
 
     if (
-      !sameEvmAddress(
-        domain.verifyingContract,
-        validContractAddresses[chainIdStr],
-      )
+      !sameEvmAddress(verifyingContract, validContractAddresses[chainIdStr])
     ) {
       throw new Error(
-        `Invalid verifying contract for chain ID ${domain.chainId}: ${domain.verifyingContract} (expected ${validContractAddresses[chainIdStr]})`,
+        `Invalid verifying contract for chain ID ${chainId}: ${verifyingContract} (expected ${validContractAddresses[chainIdStr]})`,
       );
     }
   }
 
-  // XXX: check no extra fields?
+  const extraKeys = Object.keys(extra);
+  if (extraKeys.length) {
+    throw new Error(
+      `Unexpected field(s) in Ymax domain: ${extraKeys.join(', ')}`,
+    );
+  }
 }
 
 export function validateYmaxOperationTypeName<T extends OperationTypeNames>(

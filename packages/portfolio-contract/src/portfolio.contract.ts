@@ -17,6 +17,7 @@ import type {
   Marshaller,
   StorageNode,
 } from '@agoric/internal/src/lib-chainStorage.js';
+import type { IBCConnectionInfo } from '@agoric/network/ibc';
 import {
   ChainInfoShape,
   DenomDetailShape,
@@ -33,20 +34,27 @@ import {
   type OrchestrationPowers,
   type OrchestrationTools,
 } from '@agoric/orchestration';
-import type { IBCConnectionInfo } from '@agoric/network/ibc';
 import { sameEvmAddress } from '@agoric/orchestration/src/utils/address.js';
-import type {
-  FlowConfig,
-  PortfolioPublicInvitationMaker,
-  TargetAllocation,
+import {
+  PortfolioAutoFeaturesShape,
+  type ChainTokenMetadata,
+  type FlowConfig,
+  type PortfolioAgentGrantee,
+  type PortfolioAgentKey,
+  type PortfolioPermissionsExt,
+  type PortfolioPublicInvitationMaker,
+  type TargetAllocation,
 } from '@agoric/portfolio-api';
 import {
   AxelarChain,
   DEFAULT_FLOW_CONFIG,
-  YieldProtocol,
   FlowConfigShape,
+  PortfolioPlannerAgent,
+  YieldProtocol,
 } from '@agoric/portfolio-api/src/constants.js';
+import { ChainTokenMetadataShape } from '@agoric/portfolio-api/src/type-guards.js';
 import type { YmaxFullDomain } from '@agoric/portfolio-api/src/evm-wallet/eip712-messages.js';
+import { portfolioPermissionsFromEIP712 } from '@agoric/portfolio-api/src/portfolio-permissions.js';
 import type {
   PermitDetails,
   YmaxOperationDetails,
@@ -58,10 +66,11 @@ import { InvitationShape } from '@agoric/zoe/src/typeGuards.js';
 import type { Instance } from '@agoric/zoe/src/zoeService/types.js';
 import type { Zone } from '@agoric/zone';
 import { Fail, q } from '@endo/errors';
-import { E } from '@endo/far';
+import { E, type ERef } from '@endo/far';
 import { makeMarshal } from '@endo/marshal';
 import type { CopyRecord } from '@endo/pass-style';
 import { M, objectMap } from '@endo/patterns';
+import type { PortfolioDelegationClient } from './delegation.exo.ts';
 import { prepareEVMWalletHandlerKit } from './evm-wallet-handler.exo.ts';
 import { preparePlanner } from './planner.exo.ts';
 import {
@@ -202,9 +211,11 @@ const EVMContractAddressesShape: TypedPattern<EVMContractAddresses> =
       gasService: M.string(),
     },
     {
+      cctpRelayer: M.string(),
       remoteAccountFactory: M.string(),
       remoteAccountRouter: M.string(),
       remoteAccountImplementation: M.string(),
+      oneInchRouter: M.string(),
     },
   );
 
@@ -219,9 +230,11 @@ export type AxelarConfig = {
   };
 };
 
-interface PostalServiceI {
+interface PostalService {
+  getDepositFacet(addr: string): Promise<unknown>;
   deliverPayment(addr: string, pmt: Payment): Promise<void>;
 }
+type PostalServiceInstance = Instance<() => { publicFacet: PostalService }>;
 
 const AxelarConfigPattern = M.splitRecord({
   axelarId: M.string(),
@@ -258,9 +271,13 @@ export type EVMContractAddresses = {
   aaveUSDC: `0x${string}`;
   aaveRewardsController: `0x${string}`;
   compoundRewardsController: `0x${string}`;
+  merkleDistributor?: `0x${string}`;
   gateway: `0x${string}`;
   gasService: `0x${string}`;
+  cctpRelayer?: `0x${string}`;
   walletHelper: `0x${string}`;
+  /** 1inch AggregationRouterV6; mainnet-only (1inch has no testnet support) */
+  oneInchRouter?: `0x${string}`;
 } & Partial<BeefyContracts> &
   Partial<ERC4626Contracts>;
 
@@ -301,7 +318,16 @@ export type PortfolioPrivateArgs = OrchestrationPowers & {
   contracts: EVMContractAddressesMap;
   walletBytecode: `0x${string}`;
   gmpAddresses: GmpAddresses;
+  chainMetadata?: ChainTokenMetadata;
   defaultFlowConfig?: FlowConfig | null;
+  // Keep new private args optional: seemingly small breaking changes in
+  // startup configuration often turn out to be expensive across upgrade,
+  // bootstrap, and test paths.
+  // Production normally passes the postal-service instance and lets the
+  // contract get its public facet from Zoe. Tests may pass the public facet
+  // directly to avoid standing up a full Zoe-managed postal-service contract.
+  postalService?: PostalService;
+  postalServiceInstance?: PostalServiceInstance;
 };
 
 export const privateArgsShape: TypedPattern<PortfolioPrivateArgs> =
@@ -321,7 +347,10 @@ export const privateArgsShape: TypedPattern<PortfolioPrivateArgs> =
       gmpAddresses: GmpAddressesShape,
     },
     {
+      chainMetadata: ChainTokenMetadataShape,
       defaultFlowConfig: M.or(FlowConfigShape, M.null()),
+      postalService: M.remotable('PostalService'),
+      postalServiceInstance: M.remotable('PostalServiceInstance'),
     },
     {},
   );
@@ -391,8 +420,11 @@ export const contract = async (
     walletBytecode,
     storageNode,
     gmpAddresses,
+    chainMetadata = {},
     timerService,
     defaultFlowConfig = DEFAULT_FLOW_CONFIG,
+    postalService,
+    postalServiceInstance,
   } = privateArgs;
   const { brands } = zcf.getTerms();
   const { orchestrateAll, zoeTools, chainHub, vowTools } = tools;
@@ -491,6 +523,7 @@ export const contract = async (
     },
     axelarIds,
     contracts,
+    chainMetadata,
     walletBytecode,
     gmpAddresses,
     resolverClient,
@@ -560,6 +593,79 @@ export const contract = async (
     txfrCtx,
   );
 
+  const portfolios = zone.mapStore<number, PortfolioKit>('portfolios');
+  const getPortfolio = (id: number) => portfolios.get(id);
+
+  const plannerDelegations = zone.mapStore<
+    PortfolioKit['planner'],
+    PortfolioDelegationClient
+  >('plannerDelegations', {
+    keyShape: M.remotable('Portfolio planner'),
+    valueShape: M.remotable('PortfolioDelegationClient'),
+  });
+  const setPlannerDelegation = (
+    portfolioPlanner: PortfolioKit['planner'],
+    client: PortfolioDelegationClient,
+  ): void => {
+    if (plannerDelegations.has(portfolioPlanner)) {
+      plannerDelegations.set(portfolioPlanner, client);
+    } else {
+      plannerDelegations.init(portfolioPlanner, client);
+    }
+  };
+  const getPlannerDelegation = (
+    portfolioPlanner: PortfolioKit['planner'],
+  ): PortfolioDelegationClient | undefined => {
+    if (!plannerDelegations.has(portfolioPlanner)) {
+      return undefined;
+    }
+    return plannerDelegations.get(portfolioPlanner);
+  };
+
+  const postalServiceP: ERef<PostalService> | undefined = postalServiceInstance
+    ? E(zcf.getZoeService()).getPublicFacet(postalServiceInstance)
+    : postalService;
+
+  /**
+   * Sets a delegation for the planner, or delivers it to an agoric address as an invitation.
+   *
+   * Mint a delegation invitation for one portfolio and deliver it to `grantee`.
+   * The grantee redeems it once and saves the resulting wallet-store entry
+   * for later `invokeEntry` calls. Reachable only via `evmHandler.grant`,
+   * which requires the caller to already hold the per-portfolio evmHandler
+   * facet — i.e., the per-wallet `wallet.portfolios.get(id)` lookup has
+   * already authorized the signer as the portfolio's owner.
+   */
+  const deliverDelegation = async (
+    client: PortfolioDelegationClient,
+    portfolioId: number,
+    agentId: number,
+    grantee: PortfolioAgentGrantee,
+    permissions: PortfolioPermissionsExt,
+  ): Promise<void> => {
+    if (grantee === PortfolioPlannerAgent) {
+      const planner = getPortfolio(portfolioId)!.planner;
+      setPlannerDelegation(planner, client);
+      return;
+    }
+
+    const ps =
+      postalServiceP || Fail`postal service not configured in private args`;
+    const invitation = await zcf.makeInvitation(
+      (seat: ZCFSeat) => {
+        seat.exit();
+        return client;
+      },
+      'portfolioMandate',
+      harden({
+        portfolioId,
+        agentId: `agent${agentId}` satisfies PortfolioAgentKey,
+        permissions,
+      }),
+    );
+    await E(ps).deliverPayment(grantee, invitation);
+  };
+
   const makePortfolioKit = preparePortfolioKit(zone, {
     zcf,
     vowTools,
@@ -575,10 +681,8 @@ export const contract = async (
     usdcBrand: brands.USDC,
     eip155ChainIdToAxelarChain,
     contracts,
+    deliverDelegation,
   });
-
-  const portfolios = zone.mapStore<number, PortfolioKit>('portfolios');
-  const getPortfolio = (id: number) => portfolios.get(id);
 
   /**
    * Generate sequential portfolio IDs while keeping the portfolios collection private.
@@ -617,7 +721,11 @@ export const contract = async (
     offerArgs,
     kit,
     config = defaultFlowConfig,
-  ) => orchFns2.openPortfolio(seat, offerArgs, kit, ...flowCfg(config));
+  ) =>
+    orchFns2.openPortfolio(seat, offerArgs, kit, {
+      ...config,
+      explicitStartFlow: true,
+    });
 
   const usedAccessTokens = zone.makeOnce(
     'usedAccessTokens',
@@ -692,12 +800,26 @@ export const contract = async (
     /**
      * Open a portfolio for EVM users with a signed Permit2 deposit.
      *
+     * If `data` includes `grantee`, this also performs the combined
+     * open+grant flow: delegate control to that Agoric address in the same
+     * signed message, reusing the same authorization and validation as a
+     * standalone `grant()`.
+     *
+     * Ordering guarantee: a rejected combined grant preflight aborts before
+     * the portfolio kit is allocated or the funding flow starts, so no
+     * portfolio shell is published and no deposit is pulled. Funding is still
+     * fire-and-forget, so a later funding failure can leave a delegated-but-
+     * unfunded portfolio.
+     *
      * @returns storagePath (vstorage) and evmHandler facet
      *
      * @see {@link openPortfolio} for the flow implementation
      */
     async openPortfolioFromEVM(
-      { allocations }: YmaxOperationDetails<'OpenPortfolio'>['data'],
+      data:
+        | YmaxOperationDetails<'OpenPortfolio'>['data']
+        | YmaxOperationDetails<'OpenPortfolioWithAutoFeatures'>['data']
+        | YmaxOperationDetails<'OpenPortfolioWithGrant'>['data'],
       permitDetails: PermitDetails,
     ): Promise<{
       storagePath: string;
@@ -710,7 +832,10 @@ export const contract = async (
 
       // XXX: validate instruments
       const targetAllocation: TargetAllocation = Object.fromEntries(
-        allocations.map(({ instrument, portion }) => [instrument, portion]),
+        data.allocations.map(({ instrument, portion }) => [
+          instrument,
+          portion,
+        ]),
       );
 
       const fromChain =
@@ -721,11 +846,63 @@ export const contract = async (
       sameEvmAddress(permitDetails.token, contracts[fromChain].usdc) ||
         Fail`permit2 token address ${permitDetails.token} does not match usdc contract address ${contracts[fromChain].usdc} for chain ${fromChain}`;
       const amount = AmountMath.make(brands.USDC, permitDetails.amount);
+      const grantee =
+        'grantee' in data && data.grantee !== undefined
+          ? data.grantee
+          : undefined;
+      const features =
+        'features' in data && data.features !== undefined
+          ? data.features
+          : undefined;
+
+      // Validate the nested permission/feature records before any preflight
+      // or portfolio allocation below. `grant()`/`setAutoFeatures()` already
+      // enforce these shapes, but only after `makeNextPortfolioKit()` has
+      // allocated a persistent kit -- validating here first keeps a
+      // combined open+grant/setAutoFeatures message carrying an
+      // unrecognized permission/feature key (kept, not dropped, per
+      // AGO-1131) from leaving an orphaned shell.
+      if (features !== undefined) {
+        mustMatch(features, PortfolioAutoFeaturesShape);
+      }
+      const granteePermissions = grantee
+        ? portfolioPermissionsFromEIP712(grantee.permissions)
+        : undefined;
+
+      await null;
+      if (grantee) {
+        // Preflight the smart wallet depositFacet before allocating a
+        // portfolio ID. `grant()` will still deliver the invitation below, but
+        // this keeps an unregistered grantee from leaving an orphaned shell.
+        const ps =
+          postalServiceP || Fail`postal service not configured in private args`;
+        await E(ps).getDepositFacet(grantee.address);
+      }
 
       // Store the authenticated source EVM account in CAIP-10 format
       const sourceAccountId =
         `eip155:${permitDetails.chainId}:${permitDetails.permit2Payload.owner.toLowerCase()}` as AccountId;
       const kit = makeNextPortfolioKit({ sourceAccountId });
+
+      if (features !== undefined) {
+        // setAutoFeatures is promptly resolved
+        await vowTools.asPromise(kit.evmHandler.setAutoFeatures(features));
+      }
+      if (grantee) {
+        // `grant()` already enforces the shared auth and permission checks.
+        // `asPromise()` is safe because grant delivery is prompt: it hands the
+        // invitation to an already-provisioned smart wallet via
+        // `deliverDelegation` / `NamesByAddress`, so success resolves promptly
+        // and an unregistered grantee rejects promptly too.
+        await vowTools.asPromise(
+          // cast from EIP-712 string to agoric1 Bech32 address, as in the
+          // standalone Grant handler; the string is looked up in NamesByAddress.
+          kit.evmHandler.grant(
+            grantee.address as Bech32Address,
+            granteePermissions ?? Fail`missing grantee permissions`,
+          ),
+        );
+      }
 
       const seat = zcf.makeEmptySeatKit().zcfSeat;
 
@@ -788,11 +965,9 @@ export const contract = async (
   );
 
   const makePlanner = preparePlanner(zone.subZone('planner'), {
-    zcf,
-    rebalance,
-    getPortfolio,
+    getPortfolioPlanner: id => getPortfolio(id).planner,
+    getPlannerDelegation,
     shapes: offerArgsShapes,
-    vowTools,
   });
 
   const makePlannerInvitation = prepareResultOnlyInvitation('planner', () =>
@@ -849,7 +1024,7 @@ export const contract = async (
       },
       async deliverResolverInvitation(
         address: string,
-        instancePS: Instance<() => { publicFacet: PostalServiceI }>,
+        instancePS: Instance<() => { publicFacet: PostalService }>,
       ) {
         const zoe = zcf.getZoeService();
         const pfP = E(zoe).getPublicFacet(instancePS);
@@ -872,7 +1047,7 @@ export const contract = async (
        */
       async deliverPlannerInvitation(
         address: string,
-        instancePS: Instance<() => { publicFacet: PostalServiceI }>,
+        instancePS: Instance<() => { publicFacet: PostalService }>,
       ) {
         trace('deliverPlannerInvitation', address, instancePS);
         const zoe = zcf.getZoeService();
@@ -891,7 +1066,7 @@ export const contract = async (
        */
       async deliverEVMWalletHandlerInvitation(
         address: string,
-        instancePS: Instance<() => { publicFacet: PostalServiceI }>,
+        instancePS: Instance<() => { publicFacet: PostalService }>,
       ) {
         trace('deliverEVMWalletHandlerInvitation');
         const zoe = zcf.getZoeService();

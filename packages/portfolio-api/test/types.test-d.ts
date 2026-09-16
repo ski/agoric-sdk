@@ -18,7 +18,10 @@ import type {
   FlowStatus,
   FlowStep,
   InterChainAccountRef,
+  PortfolioAgentKey,
   LocalChainAccountRef,
+  PlanObservations,
+  PortfolioBalancePlaceRef,
   PortfolioKey,
   ProposalType,
   SeatKeyword,
@@ -59,6 +62,29 @@ const targetAllocation: TargetAllocation = {
 };
 
 expectNotAssignable<TargetAllocation>({ Arbitrary: 100n });
+
+const planObservations = {
+  balances: {
+    '@Base': 2_000_000n,
+    Aave_Base: 8_000_000n,
+  },
+  instrumentTvls: {
+    Aave_Base: { tvlUsd: 20_000_000n },
+  },
+} satisfies PlanObservations;
+expectType<PlanObservations>(planObservations);
+expectAssignable<PortfolioBalancePlaceRef>('@Base');
+expectAssignable<PortfolioBalancePlaceRef>('Aave_Base');
+expectNotAssignable<PortfolioBalancePlaceRef>('<Deposit>');
+expectNotAssignable<PortfolioBalancePlaceRef>('+agoric');
+expectNotAssignable<PlanObservations>({
+  ...planObservations,
+  balances: { Arbitrary: 1n },
+});
+expectNotAssignable<PlanObservations>({
+  ...planObservations,
+  instrumentTvls: { Arbitrary: { tvlUsd: 1n } },
+});
 
 const emptyGive: ProposalType['openPortfolio']['give'] = {};
 const openPortfolio = {
@@ -107,6 +133,72 @@ expectAssignable<FlowDetail>({
 expectNotAssignable<FlowDetail>({ type: 'deposit' });
 expectNotAssignable<FlowDetail>({ type: 'withdraw' });
 
+expectAssignable<FlowDetail>({
+  type: 'rebalance',
+  agent: 'agent1',
+  initiatingOperation: {
+    type: 'setTargetAllocation',
+    targetAllocation,
+    status: 'pending',
+  },
+});
+expectAssignable<FlowDetail>({
+  type: 'rebalance',
+  initiatingOperation: {
+    type: 'setTargetAllocation',
+    targetAllocation,
+    status: 'ok',
+    result: { policyVersion: 3 },
+  },
+});
+expectAssignable<FlowDetail>({
+  type: 'rebalance',
+  initiatingOperation: {
+    type: 'setTargetAllocation',
+    targetAllocation,
+    status: 'error',
+    error: 'mandate rejected',
+  },
+});
+expectNotAssignable<FlowDetail>({
+  type: 'rebalance',
+  initiatingOperation: {
+    type: 'setTargetAllocation',
+    targetAllocation,
+    status: 'ok',
+  },
+});
+expectNotAssignable<FlowDetail>({
+  type: 'deposit',
+  amount: natAmount,
+  initiatingOperation: {
+    type: 'setTargetAllocation',
+    targetAllocation,
+    status: 'ok',
+    result: { policyVersion: 3 },
+  },
+});
+
+expectAssignable<FlowDetail>({
+  type: 'deposit',
+  amount: natAmount,
+  initiatingOperation: {
+    type: 'openPortfolio',
+    targetAllocation,
+    status: 'ok',
+    result: { policyVersion: 1 },
+  },
+});
+expectNotAssignable<FlowDetail>({
+  type: 'rebalance',
+  initiatingOperation: {
+    type: 'openPortfolio',
+    targetAllocation,
+    status: 'ok',
+    result: { policyVersion: 1 },
+  },
+});
+
 expectAssignable<FlowStatus>({ state: 'run', step: 1, how: 'start' });
 expectAssignable<FlowStatus>({
   state: 'fail',
@@ -125,7 +217,33 @@ const flowStep: FlowStep = {
   dest: '+agoric',
 };
 
-const flowSteps: FlowStep[] = [flowStep, { ...flowStep, dest: '@Base' }];
+const flowSteps: FlowStep[] = [
+  flowStep,
+  { ...flowStep, dest: '@Base', phases: { apply: ['tx42'] } },
+  {
+    how: 'Compound',
+    amount: natAmount,
+    src: 'Compound_Arbitrum',
+    dest: '@Arbitrum',
+    claimRewards: { tokens: ['0xCAFED00D'], minAmounts: [1000n] },
+  },
+  {
+    how: 'Compound',
+    amount: natAmount,
+    src: '@Arbitrum',
+    dest: '@Arbitrum',
+    swap: {
+      provider: '1inch',
+      tokenIn: '0xCAFED00D',
+      tokenOut: '0xDEADBEEF',
+      amountIn: 1000n,
+      flags: 0n,
+      executor: '0xca11ab1e',
+      srcReceiver: '0xBOB5C0FFEEFACADE',
+      data: '0xB0A710AD',
+    },
+  },
+];
 
 expectType<FlowKey>('flow1');
 expectNotAssignable<FlowKey>('flow');
@@ -133,9 +251,14 @@ expectNotAssignable<FlowKey>('flow');
 expectType<PortfolioKey>('portfolio2');
 expectNotAssignable<PortfolioKey>('portfolio');
 
-const flowsRunning: Record<FlowKey, FlowDetail> = {
+expectType<PortfolioAgentKey>('agent3');
+expectNotAssignable<PortfolioAgentKey>('portfolio2agent3');
+
+const flowsRunning = {
   flow1: { type: 'withdraw', amount: natAmount },
-};
+  flow2: { type: 'rebalance', awaitingSteps: true },
+  flow3: { type: 'rebalance', awaitingSteps: false, agent: 'agent3' },
+} as const;
 
 const status: StatusFor = {
   contract: {
@@ -199,6 +322,13 @@ const status: StatusFor = {
     rebalanceCount: 0,
     flowCount: 0,
     flowsRunning,
+  },
+  portfolioAgents: {
+    agent3: {
+      grantee: bech32Address,
+      permissions: { allocation: true },
+      state: 'active',
+    },
   },
   position: {
     protocol: yieldProtocol,

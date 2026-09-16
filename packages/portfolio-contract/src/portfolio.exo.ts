@@ -2,36 +2,63 @@
  * NOTE: This is host side code; can't use await.
  */
 import { AmountMath, type Brand } from '@agoric/ertp';
-import { makeTracer, mustMatch, type ERemote } from '@agoric/internal';
+import {
+  makeTracer,
+  mustMatch,
+  type ERemote,
+  type TypedPattern,
+} from '@agoric/internal';
 import type { StorageNode } from '@agoric/internal/src/lib-chainStorage.js';
 import type { EMarshaller } from '@agoric/internal/src/marshal/wrap-marshaller.js';
-import { hexToBytes } from '@noble/hashes/utils';
+import { stripPrefix } from '@agoric/internal/src/ses-utils.js';
+import type { IBCConnectionInfo } from '@agoric/network/ibc';
 import {
   type AccountId,
+  type Bech32Address,
   type Caip10Record,
   type CaipChainId,
 } from '@agoric/orchestration';
-import type { IBCConnectionInfo } from '@agoric/network/ibc';
 import {
   coerceAccountId,
   parseAccountId,
   parseAccountIdArg,
   sameEvmAddress,
 } from '@agoric/orchestration/src/utils/address.js';
-import type {
-  FundsFlowPlan,
-  FlowConfig,
-  PortfolioContinuingInvitationMaker,
-  PortfolioRemoteAccountState,
+import {
+  PortfolioAutoFeaturesShape,
+  PortfolioPermissionsShape,
+  type FlowConfig,
+  type FlowKey,
+  type FlowStatus,
+  type FundsFlowPlan,
+  type FundsFlow,
+  type PlanObservations,
+  type PortfolioAgentGrantee,
+  type PortfolioAgentStatus,
+  type PortfolioContinuingInvitationMaker,
+  type PortfolioPermissions,
+  type PortfolioPermissionsExt,
+  type PortfolioAutoFeatures,
+  type PortfolioRemoteAccountState,
+  type PortfolioAutoFeaturesExt,
+  type PortfolioDelegatedClaimRewardsParams,
+  type PortfolioDelegatedRebalanceParams,
+  type PortfolioDelegatedSetTargetAllocationParams,
+  type PortfolioGrantResult,
+  type PortfolioDelegationLifecycleResult,
+  type PortfolioSetAutoFeaturesResult,
+  type SetTargetAllocationInitiatingOperation,
+  PortfolioAutoFeaturesExtShape,
 } from '@agoric/portfolio-api';
 import {
   AxelarChain,
+  PortfolioPlannerAgent,
   SupportedChain,
   YieldProtocol,
 } from '@agoric/portfolio-api/src/constants.js';
 import type {
-  YmaxFullDomain,
   TargetAllocation as EIP712Allocation,
+  YmaxFullDomain,
 } from '@agoric/portfolio-api/src/evm-wallet/eip712-messages.js';
 import type { PermitDetails } from '@agoric/portfolio-api/src/evm-wallet/message-handler-helpers.js';
 import type { MapStore } from '@agoric/store';
@@ -40,20 +67,32 @@ import type { TargetRegistration } from '@agoric/vats/src/bridge-target.js';
 import { type Vow, type VowKit, type VowTools } from '@agoric/vow';
 import type { ZCF, ZCFSeat } from '@agoric/zoe';
 import type { Zone } from '@agoric/zone';
-import { Fail, X, bare } from '@endo/errors';
+import { bare, Fail, X } from '@endo/errors';
 import { E } from '@endo/far';
 import { M } from '@endo/patterns';
+import { hexToBytes } from '@noble/hashes/utils';
 import type { Address as EvmAddress } from 'abitype';
+import {
+  preparePortfolioDelegationKit,
+  type PortfolioDelegationClient,
+} from './delegation.exo.ts';
 import { generateNobleForwardingAddress } from './noble-fwd-calc.js';
+import {
+  assertMandateForAllocation,
+  assertMandateForPlanObservations,
+} from './mandate.ts';
+import type { EVMContractAddresses } from './portfolio.contract.ts';
 import { type LocalAccount, type NobleAccount } from './portfolio.flows.js';
 import { preparePosition, type Position } from './pos.exo.js';
 import type { makeOfferArgsShapes, MovementDesc } from './type-guards-steps.js';
 import {
-  type EVMContractAddressesMap,
   makeFlowPath,
   makeFlowStepsPath,
+  makePortfolioAgentsPath,
   makePortfolioPath,
   PoolKeyShapeExt,
+  PortfolioAgentStatusShape,
+  type EVMContractAddressesMap,
   type FlowDetail,
   type makeProposalShapes,
   type PoolKey,
@@ -63,7 +102,6 @@ import {
 } from './type-guards.js';
 import { predictWalletAddress } from './utils/evm-orch-factory.js';
 import { predictRemoteAccountAddress } from './utils/evm-orch-router.ts';
-import type { EVMContractAddresses } from './portfolio.contract.ts';
 
 const trace = makeTracer('PortExo');
 
@@ -117,21 +155,46 @@ export type AccountInfoFor = Record<AxelarChain, GMPAccountInfo> & {
   noble: NobleAccountInfo;
 };
 
+type PortfolioAgentInfo = PortfolioAgentStatus & {
+  activeClient?: PortfolioDelegationClient;
+};
+
+const PortfolioAgentInfoShape: TypedPattern<PortfolioAgentInfo> = M.and(
+  PortfolioAgentStatusShape,
+  M.splitRecord(
+    {},
+    {
+      activeClient: M.remotable('PortfolioDelegationClient'),
+    },
+    M.record(), // extensible
+  ),
+);
+
+type MaybeResolvedVowKit<T> =
+  | VowKit<T>
+  | (Omit<VowKit<T>, 'resolver'> & { resolver?: undefined });
+
+type RunningFlowDetail = {
+  sync: MaybeResolvedVowKit<FundsFlow>;
+} & FlowDetail;
+
 type PortfolioKitState = {
   portfolioId: number;
   accountsPending: MapStore<SupportedChain, VowKit<AccountInfo>>;
   accounts: MapStore<SupportedChain, AccountInfo>;
   positions: MapStore<PoolKey, Position>;
-  flowsRunning: MapStore<
-    number,
-    { sync: VowKit<MovementDesc[] | FundsFlowPlan> } & FlowDetail
-  >;
+  flowsRunning: MapStore<number, RunningFlowDetail>;
+  delegations?: MapStore<number, PortfolioAgentInfo>;
+  plannerAgentId?: number;
+  enabledAutoFeatures?: PortfolioAutoFeatures;
   nextFlowId: number;
   targetAllocation?: TargetAllocation;
   policyVersion: number;
   rebalanceCount: number;
   /** CAIP-10 account ID of the authenticated EVM account that opened this portfolio */
   sourceAccountId?: AccountId;
+  /** Noble ICA retained while its forwarding-account registration is retried. */
+  nobleAccountUnderProvision?: NobleAccountInfo;
   /** reserved for future use */
   etc: unknown;
 };
@@ -143,11 +206,15 @@ export const PortfolioStateShape = {
   accounts: M.remotable('accounts'),
   positions: M.remotable('positions'),
   flowsRunning: M.remotable('flowsRunning'),
+  delegations: M.opt(M.remotable('delegations')),
+  plannerAgentId: M.opt(M.number()),
+  enabledAutoFeatures: M.opt(PortfolioAutoFeaturesExtShape),
   nextFlowId: M.number(),
   targetAllocation: M.opt(M.record()),
   policyVersion: M.number(),
   rebalanceCount: M.number(),
   sourceAccountId: M.opt(M.string()),
+  nobleAccountUnderProvision: M.opt(M.any()),
   etc: M.any(),
 };
 harden(PortfolioStateShape);
@@ -275,18 +342,52 @@ const accountStateByChain = (
 
 const { fromEntries } = Object;
 
+const makePortfolioAgentsRecord = (
+  delegations?: PortfolioKitState['delegations'],
+): StatusFor['portfolioAgents'] =>
+  harden(
+    delegations
+      ? fromEntries(
+          [...delegations.entries()].map(
+            ([agentId, { activeClient: _, ...status }]) => [
+              `agent${agentId}`,
+              status,
+            ],
+          ),
+        )
+      : {},
+  );
+
 /** publish everyting about flowsRunning but the sync VowKit */
 const makeFlowsRunningRecord = (
   flowsRunning: PortfolioKitState['flowsRunning'],
-): StatusFor['portfolio']['flowsRunning'] =>
-  harden(
-    fromEntries(
-      [...flowsRunning.entries()].map(([num, { sync: _s, ...data }]) => [
-        `flow${num}`,
-        data,
-      ]),
-    ),
-  );
+): StatusFor['portfolio']['flowsRunning'] => {
+  const storedEntries = [...flowsRunning.entries()];
+  const statusEntries = storedEntries.map(([num, stored]) => {
+    const {
+      sync: { resolver },
+      ...data
+    } = stored;
+    return [`flow${num}`, { ...data, awaitingSteps: !!resolver }];
+  });
+  return harden(fromEntries(statusEntries));
+};
+
+const assertExternalDelegationTarget = (
+  state: PortfolioKitState,
+  agentId: number,
+) => {
+  const { delegations, plannerAgentId } = state;
+  delegations?.has(agentId) || Fail`no delegation found for agent ${agentId}`;
+  const delegation = delegations!.get(agentId);
+  agentId !== plannerAgentId ||
+    Fail`planner delegation cannot be changed or revoked externally`;
+  delegation.grantee !== PortfolioPlannerAgent ||
+    delegation.state === 'revoked' ||
+    Fail`active planner delegation agent${agentId} is not current`;
+  delegation.state === 'active' ||
+    Fail`delegation agent${agentId} cannot be changed or revoked while ${delegation.state}`;
+};
 
 export type PublishStatusFn = <K extends keyof StatusFor>(
   path: string[],
@@ -313,6 +414,7 @@ export const preparePortfolioKit = (
     usdcBrand,
     eip155ChainIdToAxelarChain,
     contracts,
+    deliverDelegation,
   }: {
     rebalance: (
       seat: ZCFSeat,
@@ -324,7 +426,7 @@ export const preparePortfolioKit = (
       seat: ZCFSeat,
       offerArgs: unknown,
       kit: PortfolioKitCycleBreaker,
-      flowDetail: FlowDetail,
+      flowDetail?: FlowDetail,
       startedFlow?: { stepsP: Vow<MovementDesc[]>; flowId: number },
       config?: FlowConfig,
       options?: unknown,
@@ -349,6 +451,19 @@ export const preparePortfolioKit = (
       [chainId in `${number | bigint}`]?: AxelarChain;
     };
     contracts: EVMContractAddressesMap;
+    /**
+     * Deliver a previously created delegation client invitation to `grantee`.
+     * The closure encapsulates the delivery dependencies.
+     *
+     * Must be prompt.
+     */
+    deliverDelegation: (
+      client: PortfolioDelegationClient,
+      portfolioId: number,
+      agentId: number,
+      grantee: PortfolioAgentGrantee,
+      permissions: PortfolioPermissionsExt,
+    ) => Promise<void>;
   },
 ) => {
   // Ephemeral node cache
@@ -381,6 +496,17 @@ export const preparePortfolioKit = (
   });
 
   const makePosition = preparePosition(zone, emptyTransferState, publishStatus);
+  const makeDelegationKit = preparePortfolioDelegationKit(
+    zone.subZone('delegation'),
+    { zcf },
+  );
+  const makeDelegationsStore = (
+    portfolioId: number,
+  ): PortfolioKitState['delegations'] =>
+    zone.detached().mapStore(`portfolio${portfolioId}:delegations`, {
+      keyShape: M.number(),
+      valueShape: PortfolioAgentInfoShape,
+    }) as PortfolioKitState['delegations'];
 
   return zone.exoClassKit(
     'Portfolio',
@@ -408,6 +534,7 @@ export const preparePortfolioKit = (
           keyShape: M.number(),
           valueShape: M.record(),
         }),
+        delegations: undefined,
         accounts: zone.detached().mapStore('accounts', {
           keyShape: M.string(),
           valueShape: M.or(
@@ -422,10 +549,13 @@ export const preparePortfolioKit = (
           keyShape: PoolKeyShapeExt,
           valueShape: M.remotable('Position'),
         }),
+        plannerAgentId: undefined,
+        enabledAutoFeatures: undefined,
         targetAllocation: undefined,
         policyVersion: 0,
         rebalanceCount: 0,
         sourceAccountId,
+        nobleAccountUnderProvision: undefined,
         etc: undefined,
       };
     },
@@ -444,6 +574,8 @@ export const preparePortfolioKit = (
           Fail`vestigial`;
         },
       },
+      // XXX reader does not provide access for everything published by reporter
+      // known architectural gap pending demand
       reader: {
         /**
          * Get the LocalAccount for the current chain.
@@ -512,8 +644,192 @@ export const preparePortfolioKit = (
         getSourceAccountId(): AccountId | undefined {
           return this.state.sourceAccountId;
         },
+        checkVersion(versionPre: number, countPre: number) {
+          const { policyVersion, rebalanceCount } = this.state;
+          policyVersion === versionPre ||
+            Fail`expected policyVersion ${policyVersion}; got ${versionPre}`;
+          rebalanceCount === countPre ||
+            Fail`expected rebalanceCount ${rebalanceCount}; got ${countPre}`;
+        },
+      },
+      delegationHelper: {
+        getAuthorizedDelegation(
+          client: PortfolioDelegationClient,
+          agentId: number,
+          required: Partial<PortfolioPermissions> = {},
+        ) {
+          const { delegations, portfolioId } = this.state;
+          if (!delegations) {
+            throw Fail`delegation client is not active for portfolio ${portfolioId}`;
+          }
+          const status = delegations.get(agentId);
+          status.activeClient === client ||
+            Fail`delegation client is not active for agent${agentId}`;
+          status.state === 'active' ||
+            Fail`delegation agent${agentId} is not active; current state is ${status.state}`;
+
+          for (const permission of Object.keys(
+            required,
+          ) as (keyof PortfolioPermissions)[]) {
+            status.permissions[permission] ||
+              Fail`delegation agent${agentId} does not have required permission ${permission}`;
+          }
+          return status;
+        },
+        getPortfolioId(client: PortfolioDelegationClient, agentId: number) {
+          this.facets.delegationHelper.getAuthorizedDelegation(client, agentId);
+          const { reader } = this.facets;
+          return reader.getPortfolioId();
+        },
+        getAutoFeatures(client: PortfolioDelegationClient, agentId: number) {
+          this.facets.delegationHelper.getAuthorizedDelegation(client, agentId);
+          const { enabledAutoFeatures } = this.state;
+          return enabledAutoFeatures;
+        },
+        getTargetAllocation(
+          client: PortfolioDelegationClient,
+          agentId: number,
+        ) {
+          this.facets.delegationHelper.getAuthorizedDelegation(client, agentId);
+          const { reader } = this.facets;
+          return reader.getTargetAllocation();
+        },
+        submitTargetAllocation(
+          client: PortfolioDelegationClient,
+          agentId: number,
+          delegatedSetTargetAllocationParams: PortfolioDelegatedSetTargetAllocationParams,
+        ): FlowKey {
+          const { reader, manager, delegationHelper } = this.facets;
+          const delegation = delegationHelper.getAuthorizedDelegation(
+            client,
+            agentId,
+            { allocation: true },
+          );
+          const { syncState, targetAllocation, agentMemo } =
+            delegatedSetTargetAllocationParams;
+
+          const { policyVersion, rebalanceCount } = syncState;
+          reader.checkVersion(policyVersion, rebalanceCount);
+          const { permissions } = delegation;
+          const allocation = permissions.allocation;
+          const needsPlanObservations =
+            typeof allocation === 'object' &&
+            (allocation.minVaultTvlUsd !== undefined ||
+              allocation.maxVaultShareBps !== undefined);
+          const { zcfSeat: emptySeat } = zcf.makeEmptySeatKit();
+          const flowDetail: FlowDetail = {
+            type: 'rebalance',
+            agent: `agent${agentId}`,
+            createdAtPolicyVersion: policyVersion,
+            ...(agentMemo != null && { agentMemo }),
+            initiatingOperation: {
+              type: 'setTargetAllocation',
+              targetAllocation,
+              status: 'pending',
+            },
+          };
+          const startedFlow = manager.startFlow(flowDetail);
+          // Rely on platform-level unhandled Vow reporting rather than ad-hoc
+          // contract logging. See https://github.com/Agoric/agoric-sdk/issues/10576
+          void executePlan(emptySeat, {}, this.facets, undefined, startedFlow);
+
+          const { flowId } = startedFlow;
+          try {
+            assertMandateForAllocation(permissions, targetAllocation);
+            if (!needsPlanObservations) {
+              const resultingPolicyVersion =
+                manager.updateTargetAllocation(targetAllocation);
+              this.facets.planner.resolvePendingPolicy(
+                flowId,
+                resultingPolicyVersion,
+              );
+            }
+          } catch (reason) {
+            const message =
+              reason instanceof Error ? reason.message : String(reason);
+            this.facets.planner.rejectFlowPlan(flowId, message);
+          }
+          return `flow${flowId}`;
+        },
+        submitRebalance(
+          client: PortfolioDelegationClient,
+          agentId: number,
+          delegatedRebalanceParams: PortfolioDelegatedRebalanceParams,
+        ): FlowKey {
+          const { reader, manager, delegationHelper } = this.facets;
+          const delegation = delegationHelper.getAuthorizedDelegation(
+            client,
+            agentId,
+            { rebalance: true },
+          );
+          const { syncState, agentMemo } = delegatedRebalanceParams;
+
+          const { policyVersion, rebalanceCount } = syncState;
+          reader.checkVersion(policyVersion, rebalanceCount);
+          const { permissions } = delegation;
+          const targetAllocation =
+            typeof permissions.allocation === 'object'
+              ? (reader.getTargetAllocation() ??
+                Fail`delegated rebalance requires target allocation`)
+              : undefined;
+          const { zcfSeat: emptySeat } = zcf.makeEmptySeatKit();
+
+          const flowDetail: FlowDetail = {
+            type: 'rebalance',
+            agent: `agent${agentId}`,
+            createdAtPolicyVersion: policyVersion,
+            ...(agentMemo != null && { agentMemo }),
+          };
+          const startedFlow = manager.startFlow(flowDetail);
+          // Rely on platform-level unhandled Vow reporting rather than ad-hoc
+          // contract logging. See https://github.com/Agoric/agoric-sdk/issues/10576
+          void executePlan(emptySeat, {}, this.facets, undefined, startedFlow);
+
+          const { flowId } = startedFlow;
+          if (targetAllocation) {
+            try {
+              assertMandateForAllocation(permissions, targetAllocation);
+            } catch (reason) {
+              const message =
+                reason instanceof Error ? reason.message : String(reason);
+              this.facets.planner.rejectFlowPlan(flowId, message);
+            }
+          }
+          return `flow${flowId}`;
+        },
+        submitClaimRewards(
+          client: PortfolioDelegationClient,
+          agentId: number,
+          delegatedClaimRewardsParams: PortfolioDelegatedClaimRewardsParams,
+        ): FlowKey {
+          const { reader, manager, delegationHelper } = this.facets;
+          delegationHelper.getAuthorizedDelegation(client, agentId, {
+            claimRewards: true,
+          });
+          const { syncState, agentMemo } = delegatedClaimRewardsParams;
+
+          const { policyVersion, rebalanceCount } = syncState;
+          reader.checkVersion(policyVersion, rebalanceCount);
+          const { zcfSeat: emptySeat } = zcf.makeEmptySeatKit();
+
+          const flowDetail: FlowDetail = {
+            type: 'claimRewards',
+            agent: `agent${agentId}`,
+            ...(agentMemo != null && { agentMemo }),
+          };
+          const startedFlow = manager.startFlow(flowDetail);
+          // This flow does its own error handling and always exits the seat
+          void executePlan(emptySeat, {}, this.facets, undefined, startedFlow);
+
+          const { flowId } = startedFlow;
+          return `flow${flowId}`;
+        },
       },
       reporter: {
+        /**
+         * Publishing is assumed to succeed; there is no cost-effective retry or
+         * compensation path for vstorage writes in this contract.
+         */
         publishStatus() {
           const {
             portfolioId,
@@ -526,6 +842,7 @@ export const preparePortfolioKit = (
             policyVersion,
             rebalanceCount,
             sourceAccountId,
+            enabledAutoFeatures,
           } = this.state;
 
           const agoricAux = (): Pick<
@@ -535,11 +852,16 @@ export const preparePortfolioKit = (
             const { lca, lcaIn } = accounts.get('agoric') as AgoricAccountInfo;
             const { value: recipient } = lca.getAddress();
             const { value: depositAddress } = lcaIn.getAddress();
-            const nobleForwardingAddress = generateNobleForwardingAddress(
-              transferChannels.noble.counterPartyChannelId,
-              recipient,
-            );
-            return { depositAddress, nobleForwardingAddress };
+            const nobleForwardingAddress = accounts.has('noble')
+              ? generateNobleForwardingAddress(
+                  transferChannels.noble.counterPartyChannelId,
+                  recipient,
+                )
+              : undefined;
+            return {
+              depositAddress,
+              ...(nobleForwardingAddress && { nobleForwardingAddress }),
+            };
           };
 
           publishStatus(makePortfolioPath(portfolioId), {
@@ -554,7 +876,18 @@ export const preparePortfolioKit = (
             accountsPending: [...accountsPending.keys()],
             policyVersion,
             rebalanceCount,
+            ...(enabledAutoFeatures && { enabledAutoFeatures }),
           } satisfies StatusFor['portfolio']);
+        },
+        publishAgents() {
+          const { portfolioId, delegations } = this.state;
+          if (!delegations) {
+            return;
+          }
+          publishStatus(
+            makePortfolioAgentsPath(portfolioId),
+            makePortfolioAgentsRecord(delegations),
+          );
         },
         finishFlow(flowId) {
           const { flowsRunning } = this.state;
@@ -573,37 +906,172 @@ export const preparePortfolioKit = (
             publishStatus(makeFlowStepsPath(portfolioId, id, 'order'), order);
           }
         },
-        publishFlowStatus(id: number, status: StatusFor['flow']) {
-          const { portfolioId } = this.state;
-          publishStatus(makeFlowPath(portfolioId, id), status);
+        /**
+         * Merge the given status with the flow's detail and publish to vstorage.
+         *
+         * Will throw if the flow is not running
+         */
+        publishFlowStatus(id: number, status: FlowStatus) {
+          const { portfolioId, flowsRunning } = this.state;
+          const { sync: _s, ...detail } = flowsRunning.get(id);
+          publishStatus(makeFlowPath(portfolioId, id), {
+            ...status,
+            ...detail,
+          });
         },
       },
       planner: {
-        submitVersion(versionPre: number, countPre: number) {
+        validateAndCommitPlanPolicy(
+          flowId: number,
+          observations: PlanObservations | undefined,
+          versionPre: number,
+          countPre: number,
+        ) {
+          this.facets.reader.checkVersion(versionPre, countPre);
+          const { delegations, flowsRunning } = this.state;
+          const detail = flowsRunning.get(flowId);
+          const { agent } = detail;
+          if (!agent) {
+            const { policyVersion, rebalanceCount } = this.state;
+            return harden({ policyVersion, rebalanceCount });
+          }
+          if (detail.type === 'rebalance') {
+            const { createdAtPolicyVersion, initiatingOperation } = detail;
+            const targetAllocationAlreadyCommitted =
+              initiatingOperation?.type === 'setTargetAllocation' &&
+              initiatingOperation.status === 'ok';
+            if (!targetAllocationAlreadyCommitted) {
+              createdAtPolicyVersion === this.state.policyVersion ||
+                Fail`mandate.policyVersion.changed`;
+            }
+          }
+          const agentId = Number(stripPrefix('agent', agent));
+          Number.isSafeInteger(agentId) ||
+            Fail`invalid flow agent reference ${agent}`;
+          const permissions =
+            delegations?.get(agentId).permissions ??
+            Fail`missing mandate for ${agent}`;
+          const pendingTargetAllocation =
+            detail.type === 'rebalance' &&
+            detail.initiatingOperation?.type === 'setTargetAllocation' &&
+            detail.initiatingOperation.status === 'pending'
+              ? detail.initiatingOperation.targetAllocation
+              : undefined;
+          const targetAllocation =
+            pendingTargetAllocation ??
+            this.state.targetAllocation ??
+            Fail`mandate.targetAllocation.missing`;
+          assertMandateForAllocation(permissions, targetAllocation);
+          const allocation = permissions.allocation;
+          const needsObservations =
+            typeof allocation === 'object' &&
+            (allocation.minVaultTvlUsd !== undefined ||
+              allocation.maxVaultShareBps !== undefined);
+          if (needsObservations) {
+            const planObservations =
+              observations ?? Fail`mandate.observations.missing`;
+            assertMandateForPlanObservations(
+              permissions,
+              targetAllocation,
+              planObservations,
+            );
+          }
+          if (pendingTargetAllocation !== undefined) {
+            const resultingPolicyVersion =
+              this.facets.manager.updateTargetAllocation(
+                pendingTargetAllocation,
+              );
+            this.facets.planner.resolvePendingPolicy(
+              flowId,
+              resultingPolicyVersion,
+            );
+          }
           const { policyVersion, rebalanceCount } = this.state;
-          policyVersion === versionPre ||
-            Fail`expected policyVersion ${policyVersion}; got ${versionPre}`;
-          rebalanceCount === countPre ||
-            Fail`expected rebalanceCount ${rebalanceCount}; got ${countPre}`;
+          return harden({ policyVersion, rebalanceCount });
+        },
+        submitVersion(versionPre: number, countPre: number) {
+          this.facets.reader.checkVersion(versionPre, countPre);
           this.state.rebalanceCount += 1;
+          this.facets.reporter.publishStatus();
+        },
+        resolvePendingPolicy(flowId: number, policyVersion: number) {
+          const { flowsRunning } = this.state;
+          const detail = flowsRunning.get(flowId);
+          const { initiatingOperation } = detail;
+          if (
+            detail.type !== 'rebalance' ||
+            initiatingOperation?.type !== 'setTargetAllocation'
+          ) {
+            throw Fail`flow${flowId} has no pending setTargetAllocation operation`;
+          }
+          if (initiatingOperation.status !== 'pending') {
+            throw Fail`flow${flowId} setTargetAllocation operation is not pending`;
+          }
+          flowsRunning.set(
+            flowId,
+            harden({
+              ...detail,
+              initiatingOperation: {
+                type: 'setTargetAllocation',
+                targetAllocation: initiatingOperation.targetAllocation,
+                status: 'ok',
+                result: { policyVersion },
+              },
+            }),
+          );
           this.facets.reporter.publishStatus();
         },
         resolveFlowPlan(flowId: number, steps: MovementDesc[] | FundsFlowPlan) {
           const { flowsRunning } = this.state;
           const detail = flowsRunning.get(flowId);
-          detail.sync.resolver.resolve(steps);
+          const { resolver, ...sync } = detail.sync;
+          if (!resolver) {
+            throw Fail`flow${flowId} has already been resolved`;
+          }
+          resolver.resolve(steps);
+          flowsRunning.set(flowId, { ...detail, sync });
+          this.facets.reporter.publishStatus();
         },
         rejectFlowPlan(flowId: number, reason: string) {
           const { flowsRunning } = this.state;
+          const traceFlow = trace
+            .sub(`portfolio${this.state.portfolioId}`)
+            .sub(`flow${flowId}`);
           if (!flowsRunning.has(flowId)) {
-            const traceFlow = trace
-              .sub(`portfolio${this.state.portfolioId}`)
-              .sub(`flow${flowId}`);
             traceFlow('flowsRunning has nothing to reject');
             return;
           }
           const detail = flowsRunning.get(flowId);
-          detail.sync.resolver.reject(new Error(reason));
+          const { resolver, ...sync } = detail.sync;
+          if (!resolver) {
+            traceFlow('flow has already been resolved');
+            return;
+          }
+          resolver.reject(new Error(reason));
+          const { initiatingOperation } = detail;
+          let updatedDetail: RunningFlowDetail = harden({ ...detail, sync });
+          if (
+            detail.type === 'rebalance' &&
+            initiatingOperation?.type === 'setTargetAllocation' &&
+            initiatingOperation.status === 'pending'
+          ) {
+            updatedDetail = harden({
+              ...detail,
+              sync,
+              initiatingOperation: {
+                type: 'setTargetAllocation',
+                targetAllocation: initiatingOperation.targetAllocation,
+                status: 'error',
+                error: reason,
+              },
+            });
+          }
+          flowsRunning.set(flowId, updatedDetail);
+          this.facets.reporter.publishStatus();
+        },
+        getTargetAllocation() {
+          const { reader } = this.facets;
+          return reader.getTargetAllocation();
         },
       },
       /**
@@ -622,6 +1090,14 @@ export const preparePortfolioKit = (
        * initAccountInfo(info) is optional before the terminal call.
        */
       manager: {
+        getNobleAccountUnderProvision(): NobleAccountInfo | undefined {
+          return this.state.nobleAccountUnderProvision;
+        },
+        initNobleAccountUnderProvision(info: NobleAccountInfo) {
+          this.state.nobleAccountUnderProvision === undefined ||
+            Fail`Noble account provisioning already initialized`;
+          this.state.nobleAccountUnderProvision = info;
+        },
         /**
          * Legacy wrapper for {@link reserveAccountState}.
          * @see reserveAccountState
@@ -715,6 +1191,9 @@ export const preparePortfolioKit = (
             traceChain('accounts.init');
             accounts.init(info.chainName, info);
           }
+          if (info.chainName === 'noble') {
+            this.state.nobleAccountUnderProvision = undefined;
+          }
           this.facets.reporter.publishStatus();
         },
         /**
@@ -748,8 +1227,11 @@ export const preparePortfolioKit = (
             accountsPending,
           } = this.state;
           this.state.nextFlowId = flowId + 1;
-          const sync: VowKit<MovementDesc[]> = vowTools.makeVowKit();
-          if (steps) sync.resolver.resolve(steps);
+          let sync: MaybeResolvedVowKit<MovementDesc[]> = vowTools.makeVowKit();
+          if (steps) {
+            sync.resolver.resolve(steps);
+            sync = { ...sync, resolver: undefined };
+          }
           flowsRunning.init(flowId, harden({ sync, ...detail }));
           this.facets.reporter.publishStatus();
           if (accountsPending.getSize() > 0) {
@@ -789,13 +1271,259 @@ export const preparePortfolioKit = (
           return position;
         },
         setTargetAllocation(allocation: TargetAllocation) {
+          const newPolicyVersion =
+            this.facets.manager.updateTargetAllocation(allocation);
+          this.facets.reporter.publishStatus();
+          return newPolicyVersion;
+        },
+        /** state-only target update; callers are responsible for publishing */
+        updateTargetAllocation(allocation: TargetAllocation) {
           this.state.targetAllocation = allocation;
-          this.facets.manager.incrPolicyVersion();
+          return this.facets.manager.bumpPolicyVersion();
+        },
+        /** state-only version bump; callers are responsible for publishing */
+        bumpPolicyVersion() {
+          const newPolicyVersion = this.state.policyVersion + 1;
+          this.state.policyVersion = newPolicyVersion;
+          this.state.rebalanceCount = 0;
+          return newPolicyVersion;
         },
         incrPolicyVersion() {
-          this.state.policyVersion += 1;
-          this.state.rebalanceCount = 0;
+          const newPolicyVersion = this.facets.manager.bumpPolicyVersion();
           this.facets.reporter.publishStatus();
+          return newPolicyVersion;
+        },
+        /**
+         * Creates and delivers a new delegation client with the specified
+         * permissions for the specified grantee.
+         *
+         * Does not check if the grantee already has an active delegation, or if
+         * the permissions are valid.
+         *
+         * Returns promptly the `agentId` of the new delegation and the
+         * `policyVersion` it was granted at.
+         */
+        async grantDelegation(
+          grantee: PortfolioAgentGrantee,
+          permissions: PortfolioPermissionsExt,
+        ) {
+          const { portfolioId } = this.state;
+          if (!this.state.delegations) {
+            this.state.delegations = makeDelegationsStore(portfolioId);
+          }
+          const delegations = this.state.delegations!;
+          // This assumes we never delete from the delegations store. If we ever
+          // do, we'll need to introduce a dedicated counter.
+          const nextAgentId = delegations.getSize() + 1;
+          const delegationKit = makeDelegationKit({
+            agentId: nextAgentId,
+            portfolioAccess: this.facets.delegationHelper,
+          });
+          // A grant is always a policy change. Bump before initializing the
+          // record so it can be stamped with the resulting version. Only the
+          // agent-level publish happens here (below); the portfolio-level
+          // publish is left to the caller, which may have other portfolio
+          // fields (e.g. enabledAutoFeatures) to finalize first.
+          const updatedAtPolicyVersion =
+            this.facets.manager.bumpPolicyVersion();
+          // Initialize the delegation record first to avoid any race claiming
+          // the same agent ID or delivery failures resulting in a gap in the
+          // delegation records, either of which could result in a
+          // miscalculation of the next agent ID.
+          // If a delivery fails, we mark the delegation as revoked,
+          // making it unusable.
+          delegations.init(
+            nextAgentId,
+            harden({
+              grantee,
+              permissions,
+              state: 'active',
+              activeClient: delegationKit.client,
+              updatedAtPolicyVersion,
+            }),
+          );
+          await null;
+          try {
+            // `deliverDelegation` is guaranteed to promptly resolve.
+            // If we ever change that guarantee, this function will need to
+            // become an async-flow or use a vow watcher.
+            await deliverDelegation(
+              delegationKit.client,
+              portfolioId,
+              nextAgentId,
+              grantee,
+              permissions,
+            );
+          } catch (error) {
+            delegations.set(
+              nextAgentId,
+              harden({
+                grantee,
+                permissions,
+                state: 'revoked',
+                updatedAtPolicyVersion,
+              }),
+            );
+            throw error;
+          } finally {
+            this.facets.reporter.publishAgents();
+          }
+
+          return {
+            agentId: nextAgentId,
+            policyVersion: updatedAtPolicyVersion,
+          };
+        },
+        changePermissions(
+          agentId: number,
+          permissions: PortfolioPermissions,
+        ): PortfolioDelegationLifecycleResult {
+          const { delegations, portfolioId } = this.state;
+          delegations?.has(agentId) ||
+            Fail`no delegation found for agent ${agentId}`;
+          const delegation = delegations!.get(agentId);
+          delegation.state === 'active' ||
+            Fail`delegation agent${agentId} is ${delegation.state}`;
+
+          const updatedAtPolicyVersion =
+            this.facets.manager.bumpPolicyVersion();
+          delegations!.set(
+            agentId,
+            harden({
+              ...delegation,
+              permissions,
+              updatedAtPolicyVersion,
+            }),
+          );
+          this.facets.reporter.publishAgents();
+          return harden({
+            portfolioId,
+            policyVersion: updatedAtPolicyVersion,
+            agentId,
+          });
+        },
+        revokeDelegation(agentId: number): PortfolioDelegationLifecycleResult {
+          const { delegations, portfolioId } = this.state;
+          if (!delegations) {
+            throw Fail`no delegations available`;
+          }
+          const delegation = delegations.get(agentId);
+          if (!delegation) {
+            throw Fail`no delegation found for agent ${agentId}`;
+          }
+          // A revoke is always a policy change.
+          const updatedAtPolicyVersion =
+            this.facets.manager.bumpPolicyVersion();
+          // XXX: consider interacting with client to have it drop our helper facet
+          delegations.set(
+            agentId,
+            harden({
+              ...delegation,
+              state: 'revoked',
+              activeClient: undefined,
+              updatedAtPolicyVersion,
+            }),
+          );
+          if (this.state.plannerAgentId === agentId) {
+            this.state.plannerAgentId = undefined;
+            this.state.enabledAutoFeatures = undefined;
+          }
+          this.facets.reporter.publishAgents();
+          return harden({
+            portfolioId,
+            policyVersion: updatedAtPolicyVersion,
+            agentId,
+          });
+        },
+        /**
+         * Sets the pre-validated features settings on the portfolio and
+         * delivers the delegation to the planner as needed.
+         *
+         * A feature key absent from `features` leaves that feature's current
+         * setting unchanged (this is what lets an EIP-712 SetAutoFeatures
+         * message toggle just one feature); an explicit `true`/`false` always
+         * updates it.
+         *
+         * Promptly resolves with the new auto-features settings.
+         *
+         * @param features
+         */
+        async setAutoFeatures(features: PortfolioAutoFeatures) {
+          const mergedAutoFeatures: PortfolioAutoFeatures = harden({
+            ...this.state.enabledAutoFeatures,
+            ...features,
+          });
+          const permissions: PortfolioPermissions = harden({
+            allocation: false,
+            rebalance: !!mergedAutoFeatures.rebalance,
+            claimRewards: !!mergedAutoFeatures.claimRewards,
+          });
+
+          const hasAnyPermission =
+            permissions.allocation ||
+            permissions.rebalance ||
+            permissions.claimRewards;
+
+          let plannerAgentId = this.state.plannerAgentId;
+          let updateDelegation = false;
+
+          if (plannerAgentId !== undefined) {
+            // delegations must exist if there previously was a planner agent
+            const delegation = this.state.delegations!.get(plannerAgentId);
+
+            if (delegation.state !== 'active') {
+              trace(
+                `existing planner delegation ${plannerAgentId} is not active, granting a new one`,
+              );
+              plannerAgentId = undefined;
+              this.state.plannerAgentId = undefined;
+            } else {
+              updateDelegation = true;
+            }
+          }
+
+          await null;
+
+          // This call is always exactly one policy change, whether it grants
+          // a new planner delegation, updates an existing one, or only
+          // changes enabledAutoFeatures. Publishing must wait until every
+          // field touched by this operation (delegation record and/or
+          // enabledAutoFeatures) is in its final state, so a published
+          // snapshot never shows a bumped policyVersion next to stale data.
+          // `policyVersion` is captured directly from whichever bump this
+          // call caused, rather than re-read from state afterward, so an
+          // interleaved policy change can't be misattributed to this call.
+          let policyVersion: number;
+          if (hasAnyPermission && plannerAgentId === undefined) {
+            // grantDelegation is guaranteed to be prompt, safe to await here.
+            // it bumps policyVersion and publishes the agent
+            // record itself; only the portfolio-level publish is left to us.
+            try {
+              const granted = await this.facets.manager.grantDelegation(
+                PortfolioPlannerAgent,
+                permissions,
+              );
+              plannerAgentId = granted.agentId;
+              policyVersion = granted.policyVersion;
+              this.state.plannerAgentId = plannerAgentId;
+              this.state.enabledAutoFeatures = mergedAutoFeatures;
+            } finally {
+              this.facets.reporter.publishStatus();
+            }
+          } else {
+            if (updateDelegation) {
+              ({ policyVersion } = this.facets.manager.changePermissions(
+                plannerAgentId!,
+                permissions,
+              ));
+            } else {
+              policyVersion = this.facets.manager.bumpPolicyVersion();
+            }
+            this.state.enabledAutoFeatures = mergedAutoFeatures;
+            this.facets.reporter.publishStatus();
+          }
+
+          return { enabledAutoFeatures: mergedAutoFeatures, policyVersion };
         },
       },
       accountWatcher: {
@@ -1017,7 +1745,7 @@ export const preparePortfolioKit = (
             seat,
             {},
             this.facets,
-            flowDetail,
+            undefined,
             startedFlow,
             undefined,
             { evmDepositDetail: { ...depositDetails, fromChain } },
@@ -1039,6 +1767,9 @@ export const preparePortfolioKit = (
 
           !depositDetails || Fail`rebalance does not yet support deposit`;
 
+          let initiatingOperation:
+            | SetTargetAllocationInitiatingOperation
+            | undefined;
           if (allocations) {
             allocations.length > 0 ||
               Fail`rebalance with allocations requires non-empty allocations`;
@@ -1051,17 +1782,27 @@ export const preparePortfolioKit = (
               ]),
             );
 
-            this.facets.manager.setTargetAllocation(targetAllocation);
+            const policyVersion =
+              this.facets.manager.setTargetAllocation(targetAllocation);
+            initiatingOperation = {
+              type: 'setTargetAllocation',
+              targetAllocation,
+              status: 'ok',
+              result: { policyVersion },
+            };
           } else {
             const { targetAllocation } = this.state;
             (targetAllocation && Object.keys(targetAllocation).length > 0) ||
               Fail`rebalance requires targetAllocation to be set`;
           }
-          const flowDetail: FlowDetail = { type: 'rebalance' };
+          const flowDetail: FlowDetail = {
+            type: 'rebalance',
+            ...(initiatingOperation && { initiatingOperation }),
+          };
           const startedFlow = this.facets.manager.startFlow(flowDetail);
           const seat = zcf.makeEmptySeatKit().zcfSeat;
 
-          void executePlan(seat, {}, this.facets, flowDetail, startedFlow);
+          void executePlan(seat, {}, this.facets, undefined, startedFlow);
           return `flow${startedFlow.flowId}`;
         },
         /**
@@ -1117,19 +1858,118 @@ export const preparePortfolioKit = (
           const startedFlow = this.facets.manager.startFlow(flowDetail);
           const seat = zcf.makeEmptySeatKit().zcfSeat;
 
-          void executePlan(seat, {}, this.facets, flowDetail, startedFlow);
+          void executePlan(seat, {}, this.facets, undefined, startedFlow);
           return `flow${startedFlow.flowId}`;
+        },
+        /**
+         * Mint a delegation invitation for this portfolio and deliver it to
+         * `grantee`. Only reachable by holders of this portfolio's
+         * evmHandler facet — in practice the EVM wallet handler, which
+         * resolves the signer's per-wallet portfolio reference. That
+         * resolution is the authorization check; this method then enforces
+         * its own input validation.
+         *
+         * Returns promptly the resulting `portfolioId`, `policyVersion`, and
+         * `agentId` of the new delegation.
+         */
+        grant(grantee: Bech32Address, permissions: PortfolioPermissionsExt) {
+          return vowTools.asVow(async () => {
+            const { portfolioId, sourceAccountId } = this.state;
+            sourceAccountId || Fail`grant requires an EVM portfolio`;
+            mustMatch(permissions, PortfolioPermissionsShape);
+            permissions.allocation ||
+              Fail`grant requires allocation permission`;
+            await null;
+            // grantDelegation bumps policyVersion and publishes the agent
+            // record itself; publish the portfolio-level status once it
+            // settles either way, since nothing else about the portfolio
+            // changes from a plain grant.
+            let agentId: number;
+            let policyVersion: number;
+            try {
+              // Returns promise promptly resolved
+              ({ agentId, policyVersion } =
+                await this.facets.manager.grantDelegation(
+                  grantee,
+                  permissions,
+                ));
+            } finally {
+              this.facets.reporter.publishStatus();
+            }
+            return harden({
+              portfolioId,
+              policyVersion,
+              agentId,
+            }) satisfies PortfolioGrantResult;
+          });
+        },
+        changePermissions(
+          agentId: number,
+          permissions: PortfolioPermissionsExt,
+        ) {
+          return vowTools.asVow(() => {
+            const { sourceAccountId } = this.state;
+            sourceAccountId ||
+              Fail`changePermissions requires an EVM portfolio`;
+            mustMatch(permissions, PortfolioPermissionsShape);
+            assertExternalDelegationTarget(this.state, agentId);
+            const result = this.facets.manager.changePermissions(
+              agentId,
+              permissions,
+            );
+            this.facets.reporter.publishStatus();
+            return result;
+          });
+        },
+        revoke(agentId: number) {
+          return vowTools.asVow(() => {
+            const { sourceAccountId } = this.state;
+            sourceAccountId || Fail`revoke requires an EVM portfolio`;
+            assertExternalDelegationTarget(this.state, agentId);
+            const result = this.facets.manager.revokeDelegation(agentId);
+            this.facets.reporter.publishStatus();
+            return result;
+          });
+        },
+        /**
+         * Set the auto-features for this portfolio.
+         *
+         * Returns promptly the resulting `portfolioId`, `policyVersion`, and
+         * the new validated `enabledAutoFeatures` settings.
+         */
+        setAutoFeatures(features: PortfolioAutoFeaturesExt) {
+          return vowTools.asVow(async () => {
+            const { sourceAccountId } = this.state;
+            sourceAccountId || Fail`setAutoFeatures requires an EVM portfolio`;
+            mustMatch(features, PortfolioAutoFeaturesShape);
+            const { enabledAutoFeatures, policyVersion } =
+              await this.facets.manager.setAutoFeatures(features);
+            const { portfolioId } = this.state;
+            return harden({
+              portfolioId,
+              policyVersion,
+              enabledAutoFeatures,
+            }) satisfies PortfolioSetAutoFeaturesResult;
+          });
         },
       },
       rebalanceHandler: {
         async handle(seat: ZCFSeat, offerArgs: unknown) {
           mustMatch(offerArgs, offerArgsShapes.rebalance);
+          // XXX not wired to record `initiatingOperation` (AGO-1125) like the
+          // other setTargetAllocation call sites: this legacy path has no
+          // real callers (superseded by SimpleRebalance) and switching it to
+          // executePlan surfaced a separate, pre-existing bug where
+          // executePlan republishes a duplicate, badly-formatted fail entry
+          // on any step failure (unlike this `rebalance` flow's quieter
+          // handling). Revisit once that's fixed.
           const startedFlow = this.facets.manager.startFlow(
             { type: 'rebalance' },
             offerArgs.flow,
           );
 
           // This flow does its own error handling and always exits the seat
+          // XXX: rewrite to use executePlan instead of rebalance, which is legacy and broken
           void rebalance(seat, offerArgs, this.facets, startedFlow);
           return `flow${startedFlow.flowId}`;
         },
@@ -1152,33 +1992,41 @@ export const preparePortfolioKit = (
             seat,
             offerArgs,
             this.facets,
-            flowDetail,
+            undefined,
             startedFlow,
           );
           return `flow${startedFlow.flowId}`;
         },
       },
       simpleRebalanceHandler: {
-        handle(seat: ZCFSeat, offerArgs: unknown) {
+        handle(seat: ZCFSeat, offerArgs: unknown): FlowKey {
           // XXX offerArgs.flow shouldn't be allowed
           mustMatch(offerArgs, offerArgsShapes.rebalance);
-          if (offerArgs.targetAllocation) {
-            const { manager } = this.facets;
-            manager.setTargetAllocation(offerArgs.targetAllocation);
+          const { manager } = this.facets;
+          let initiatingOperation:
+            | SetTargetAllocationInitiatingOperation
+            | undefined;
+          const { targetAllocation } = offerArgs;
+          if (targetAllocation) {
+            const policyVersion = manager.setTargetAllocation(targetAllocation);
+            initiatingOperation = {
+              type: 'setTargetAllocation',
+              targetAllocation,
+              status: 'ok',
+              result: { policyVersion },
+            };
           }
           const flowDetail = {
             type: 'rebalance',
+            ...(initiatingOperation && { initiatingOperation }),
           } as FlowDetail;
-          const startedFlow = this.facets.manager.startFlow(
-            flowDetail,
-            offerArgs.flow,
-          );
+          const startedFlow = manager.startFlow(flowDetail, offerArgs.flow);
           // This flow does its own error handling and always exits the seat
           void executePlan(
             seat,
             offerArgs,
             this.facets,
-            flowDetail,
+            undefined,
             startedFlow,
           );
           return `flow${startedFlow.flowId}`;
@@ -1194,7 +2042,7 @@ export const preparePortfolioKit = (
           } as FlowDetail;
           const startedFlow = this.facets.manager.startFlow(flowDetail);
           // This flow does its own error handling and always exits the seat
-          void executePlan(seat, {}, this.facets, flowDetail, startedFlow);
+          void executePlan(seat, {}, this.facets, undefined, startedFlow);
           return `flow${startedFlow.flowId}`;
         },
       },

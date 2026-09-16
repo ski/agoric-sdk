@@ -117,17 +117,42 @@ export type OfferArgsFor = {
 };
 
 export const makeOfferArgsShapes = (usdcBrand: Brand<'nat'>) => {
-  const usdcAmountShape = makeNatAmountShape(usdcBrand, 1n);
   const movementDescShape = M.splitRecord(
     {
-      amount: usdcAmountShape,
+      // amount should be 0 for claimRewards (but is ignored) and positive
+      // otherwise.
+      amount: makeNatAmountShape(usdcBrand),
       src: AssetPlaceRefShape,
       dest: AssetPlaceRefShape,
     },
     {
       fee: AnyNatAmountShape,
       detail: M.recordOf(M.string(), M.nat()),
-      claim: M.boolean(),
+      swap: M.splitRecord(
+        {
+          provider: '1inch',
+          tokenIn: M.string(),
+          amountIn: M.nat(),
+          flags: M.nat(),
+          executor: M.string(),
+          srcReceiver: M.string(),
+          data: M.string(),
+        },
+        {
+          tokenOut: M.string(),
+        },
+      ),
+      claimRewards: M.splitRecord(
+        {
+          tokens: M.arrayOf(M.string()),
+          minAmounts: M.arrayOf(M.nat()),
+        },
+        {
+          morpho: M.splitRecord({
+            proofs: M.arrayOf(M.arrayOf(M.string())),
+          }),
+        },
+      ),
     },
     // Be robust in the face of additional properties
     M.record(),

@@ -60,7 +60,7 @@ import {
 import {
   getYmaxWitness,
   type TargetAllocation as Allocation,
-} from '@agoric/portfolio-api/src/evm-wallet/eip712-messages.ts';
+} from '@agoric/portfolio-api/src/evm-wallet/eip712-messages.js';
 import type { OfferStatus } from '@agoric/smart-wallet/src/offers.js';
 import { M } from '@agoric/store';
 import { SigningStargateClient } from '@cosmjs/stargate';
@@ -145,7 +145,9 @@ const parseTypedJSON = <T>(
   } catch (err) {
     throw makeError(err);
   }
-  return result;
+  // `mustMatch` narrows `result`, but inside this generic body TS keeps an
+  // `unknown extends T` conditional that doesn't collapse to `T`, so re-assert.
+  return result as T;
 };
 
 type PortfolioReadPublished = <P extends string>(

@@ -313,6 +313,7 @@ const erc4626VaultAddresses = harden({
   morphoGauntletUsdcFrontier: {
     mainnet: {
       Ethereum: '0x9a1D6bd5b8642C41F25e0958129B85f8E1176F3e', // https://app.morpho.org/ethereum/vault/0x9a1D6bd5b8642C41F25e0958129B85f8E1176F3e/gauntlet-usdc-frontier
+      Base: '0x1deEfABEe758AAbdC29a542B24ca3b75aFD56765', // https://app.morpho.org/base/vault/0x1deEfABEe758AAbdC29a542B24ca3b75aFD56765/gauntlet-usdc-frontier
     },
     testnet: {},
   },
@@ -338,6 +339,7 @@ const erc4626VaultAddresses = harden({
   morphoSteakhousePrimeUsdc: {
     mainnet: {
       Base: '0xBEEFE94c8aD530842bfE7d8B397938fFc1cb83b2', // https://app.morpho.org/base/vault/0xBEEFE94c8aD530842bfE7d8B397938fFc1cb83b2/steakhouse-prime-usdc
+      Ethereum: '0xbeef088055857739C12CD3765F20b7679Def0f51', // https://app.morpho.org/ethereum/vault/0xbeef088055857739C12CD3765F20b7679Def0f51/steakhouse-prime-usdc
     },
     testnet: {},
   },
@@ -351,6 +353,7 @@ const erc4626VaultAddresses = harden({
     mainnet: {
       Base: '0xeE8F4eC5672F09119b96Ab6fB59C27E1b7e44b61', // https://app.morpho.org/base/vault/0xeE8F4eC5672F09119b96Ab6fB59C27E1b7e44b61/gauntlet-usdc-prime
       Optimism: '0xC30ce6A5758786e0F640cC5f881Dd96e9a1C5C59', // https://app.morpho.org/opmainnet/vault/0xC30ce6A5758786e0F640cC5f881Dd96e9a1C5C59/gauntlet-usdc-prime
+      Ethereum: '0x8c106EEDAd96553e64287A5A6839c3Cc78afA3D0', // https://app.morpho.org/ethereum/vault/0x8c106EEDAd96553e64287A5A6839c3Cc78afA3D0/gauntlet-usdc-prime
     },
     testnet: {},
   },
@@ -369,6 +372,66 @@ const erc4626VaultAddresses = harden({
   morphoHyperithmUsdc: {
     mainnet: {
       Arbitrum: '0x4B6F1C9E5d470b97181786b26da0d0945A7cf027', // https://app.morpho.org/arbitrum/vault/0x4B6F1C9E5d470b97181786b26da0d0945A7cf027/hyperithm-usdc
+    },
+    testnet: {},
+  },
+  morphoEthenaSteakhouseUsdc: {
+    mainnet: {
+      Base: '0xBeEfF0be997Cca5B1c13A7433c2004637975739e', // https://app.morpho.org/base/vault/0xBeEfF0be997Cca5B1c13A7433c2004637975739e/ethena-x-steakhouse-usdc
+    },
+    testnet: {},
+  },
+  morphoKpkUsdcPrime: {
+    mainnet: {
+      Ethereum: '0x4Ef53d2cAa51C447fdFEEedee8F07FD1962C9ee6', // https://app.morpho.org/ethereum/vault/0x4Ef53d2cAa51C447fdFEEedee8F07FD1962C9ee6/kpk-usdc-prime
+    },
+    testnet: {},
+  },
+  morphoRockawayxUsdcYield: {
+    mainnet: {
+      Ethereum: '0xE0181090c22579B6A217f1522cbf8c9f1F0C1965', // https://app.morpho.org/ethereum/vault/0xE0181090c22579B6A217f1522cbf8c9f1F0C1965/rockawayx-usdc-yield
+    },
+    testnet: {},
+  },
+  morphoHumaUsdcMain: {
+    mainnet: {
+      Ethereum: '0x8aC91877b93330f52b2979a31a4879506021475c', // https://app.morpho.org/ethereum/vault/0x8aC91877b93330f52b2979a31a4879506021475c/huma-usdc-main
+    },
+    testnet: {},
+  },
+  morphoSteakhouseHighYieldUsdcEdition: {
+    mainnet: {
+      Base: '0xbeeff2490FEffa212faC2f6553682C219E6a8845', // https://app.morpho.org/base/vault/0xbeeff2490FEffa212faC2f6553682C219E6a8845/steakhouse-high-yield-usdc-edition
+    },
+    testnet: {},
+  },
+  morphoSteakhouseConfidentialPrimeUsdc: {
+    mainnet: {
+      Ethereum: '0xbEEF00A59B577423653A1526c7009bdE103F542B', // https://app.morpho.org/ethereum/vault/0xbEEF00A59B577423653A1526c7009bdE103F542B/steakhouse-confidential-prime-usdc
+    },
+    testnet: {},
+  },
+  morphoGauntletUsdcPrimeV2: {
+    mainnet: {
+      Base: '0x050cE30b927Da55177A4914EC73480238BAD56f0', // https://app.morpho.org/base/vault/0x050cE30b927Da55177A4914EC73480238BAD56f0/gauntlet-usdc-prime
+    },
+    testnet: {},
+  },
+  morphoReEcosystemVault: {
+    mainnet: {
+      Ethereum: '0xD1E9242e075Db4bdd3f3c721D7d5fd4180A94A7e', // https://app.morpho.org/ethereum/vault/0xD1E9242e075Db4bdd3f3c721D7d5fd4180A94A7e/re-ecosystem-vault
+    },
+    testnet: {},
+  },
+  morphoApyxUsdc: {
+    mainnet: {
+      Ethereum: '0x069662D2588fcaC24B5c209456Db965D151556f0', // https://app.morpho.org/ethereum/vault/0x069662D2588fcaC24B5c209456Db965D151556f0/apyx-usdc
+    },
+    testnet: {},
+  },
+  morphoRockawayxToriEcosystem: {
+    mainnet: {
+      Ethereum: '0x3BD9AdAE6643dDcddD02746b8B60075E56DF9478', // https://app.morpho.org/ethereum/vault/0x3BD9AdAE6643dDcddD02746b8B60075E56DF9478/rockawayx-tori-ecosystem
     },
     testnet: {},
   },
@@ -513,6 +576,21 @@ const gasServiceAddresses = harden({
   },
 });
 
+/**
+ * Address for the Merkle Distributor contract, which is used by morpho to distribute rewards
+ * @see {@link https://app.merkl.xyz/status}
+ * @type {AddressesMap}
+ */
+const merkleDistributorAddresses = harden({
+  mainnet: {
+    Arbitrum: '0x3Ef3D8bA38EBe18DB133cEc108f4D14CE00Dd9Ae',
+    Base: '0x3Ef3D8bA38EBe18DB133cEc108f4D14CE00Dd9Ae',
+    Ethereum: '0x3Ef3D8bA38EBe18DB133cEc108f4D14CE00Dd9Ae',
+    Optimism: '0x3Ef3D8bA38EBe18DB133cEc108f4D14CE00Dd9Ae',
+  },
+  testnet: {},
+});
+
 /** @see {@link https://developers.circle.com/cctp/v1/evm-smart-contracts#mainnet-contract-addresses} */
 const mainnetTokenMessenger = (rows =>
   Object.fromEntries(
@@ -542,8 +620,20 @@ const mainnetTokenMessengerV2 = (rows =>
   ]),
 );
 
+const cctpRelayer = '0xBC79861af3Ff45Dd10aDB823dD8c7F07310C9d2f';
+
+/**
+ * 1inch AggregationRouterV6, deployed at the same address on all supported EVM
+ * chains.
+ *
+ * @see {@link https://github.com/1inch/limit-order-protocol#deployments--audits-limit-orders-protocol-v4}
+ * @see {@link https://business.1inch.com/portal/documentation/apis/swap/classic-swap/quick-start}
+ */
+const oneInchRouter = '0x111111125421cA6dc452d289314280a0f8842A65';
+
 /**
  * Mainnet configuration with real contract addresses
+ *
  * @type {EVMContractAddressesMap}
  */
 const mainnetContracts = {
@@ -566,9 +656,12 @@ const mainnetContracts = {
     aaveRewardsController: aaveRewardsControllerAddresses.mainnet.Avalanche,
     Beefy_re7_Avalanche: beefyVaultAddresses.re7.mainnet.Avalanche,
     walletHelper: walletHelperAddresses.mainnet.Avalanche,
+    oneInchRouter,
+    cctpRelayer,
   },
   Ethereum: {
     aavePool: aaveAddresses.mainnet.Ethereum,
+    cctpRelayer,
     compound: compoundAddresses.mainnet.Ethereum,
     compoundRewardsController:
       compoundRewardsControllerAddresses.mainnet.Ethereum,
@@ -613,10 +706,32 @@ const mainnetContracts = {
       erc4626VaultAddresses.morphoHyperithmUsdcDegen.mainnet.Ethereum,
     ERC4626_morphoGauntletUsdcCore_Ethereum:
       erc4626VaultAddresses.morphoGauntletUsdcCore.mainnet.Ethereum,
+    ERC4626_morphoGauntletUsdcPrime_Ethereum:
+      erc4626VaultAddresses.morphoGauntletUsdcPrime.mainnet.Ethereum,
     walletHelper: walletHelperAddresses.mainnet.Ethereum,
+    ERC4626_morphoKpkUsdcPrime_Ethereum:
+      erc4626VaultAddresses.morphoKpkUsdcPrime.mainnet.Ethereum,
+    ERC4626_morphoRockawayxUsdcYield_Ethereum:
+      erc4626VaultAddresses.morphoRockawayxUsdcYield.mainnet.Ethereum,
+    ERC4626_morphoHumaUsdcMain_Ethereum:
+      erc4626VaultAddresses.morphoHumaUsdcMain.mainnet.Ethereum,
+    ERC4626_morphoSteakhousePrimeUsdc_Ethereum:
+      erc4626VaultAddresses.morphoSteakhousePrimeUsdc.mainnet.Ethereum,
+    ERC4626_morphoSteakhouseConfidentialPrimeUsdc_Ethereum:
+      erc4626VaultAddresses.morphoSteakhouseConfidentialPrimeUsdc.mainnet
+        .Ethereum,
+    ERC4626_morphoReEcosystemVault_Ethereum:
+      erc4626VaultAddresses.morphoReEcosystemVault.mainnet.Ethereum,
+    ERC4626_morphoApyxUsdc_Ethereum:
+      erc4626VaultAddresses.morphoApyxUsdc.mainnet.Ethereum,
+    ERC4626_morphoRockawayxToriEcosystem_Ethereum:
+      erc4626VaultAddresses.morphoRockawayxToriEcosystem.mainnet.Ethereum,
+    oneInchRouter,
+    merkleDistributor: merkleDistributorAddresses.mainnet.Ethereum,
   },
   Optimism: {
     aavePool: aaveAddresses.mainnet.Optimism,
+    cctpRelayer,
     compound: compoundAddresses.mainnet.Optimism,
     compoundRewardsController:
       compoundRewardsControllerAddresses.mainnet.Optimism,
@@ -636,11 +751,14 @@ const mainnetContracts = {
     Beefy_compoundUsdc_Optimism:
       beefyVaultAddresses.compoundUsdc.mainnet.Optimism,
     walletHelper: walletHelperAddresses.mainnet.Optimism,
+    oneInchRouter,
     ERC4626_morphoGauntletUsdcPrime_Optimism:
       erc4626VaultAddresses.morphoGauntletUsdcPrime.mainnet.Optimism,
+    merkleDistributor: merkleDistributorAddresses.mainnet.Optimism,
   },
   Arbitrum: {
     aavePool: aaveAddresses.mainnet.Arbitrum,
+    cctpRelayer,
     compound: compoundAddresses.mainnet.Arbitrum,
     compoundRewardsController:
       compoundRewardsControllerAddresses.mainnet.Arbitrum,
@@ -660,15 +778,18 @@ const mainnetContracts = {
     Beefy_compoundUsdc_Arbitrum:
       beefyVaultAddresses.compoundUsdc.mainnet.Arbitrum,
     walletHelper: walletHelperAddresses.mainnet.Arbitrum,
+    oneInchRouter,
     ERC4626_morphoSteakhouseHighYieldUsdc_Arbitrum:
       erc4626VaultAddresses.morphoSteakhouseHighYieldUsdc.mainnet.Arbitrum,
     ERC4626_morphoGauntletUsdcCore_Arbitrum:
       erc4626VaultAddresses.morphoGauntletUsdcCore.mainnet.Arbitrum,
     ERC4626_morphoHyperithmUsdc_Arbitrum:
       erc4626VaultAddresses.morphoHyperithmUsdc.mainnet.Arbitrum,
+    merkleDistributor: merkleDistributorAddresses.mainnet.Arbitrum,
   },
   Base: {
     aavePool: aaveAddresses.mainnet.Base,
+    cctpRelayer,
     compound: compoundAddresses.mainnet.Base,
     compoundRewardsController: compoundRewardsControllerAddresses.mainnet.Base,
     depositFactory: depositFactoryAddresses.mainnet.Base,
@@ -687,6 +808,7 @@ const mainnetContracts = {
     Beefy_morphoSeamlessUsdc_Base:
       beefyVaultAddresses.morphoSeamlessUsdc.mainnet.Base,
     walletHelper: walletHelperAddresses.mainnet.Base,
+    oneInchRouter,
     ERC4626_morphoSteakhousePrimeUsdc_Base:
       erc4626VaultAddresses.morphoSteakhousePrimeUsdc.mainnet.Base,
     ERC4626_morphoSteakhouseUsdc_Base:
@@ -695,6 +817,15 @@ const mainnetContracts = {
       erc4626VaultAddresses.morphoGauntletUsdcPrime.mainnet.Base,
     ERC4626_morphoSeamlessUsdcVault_Base:
       erc4626VaultAddresses.morphoSeamlessUsdcVault.mainnet.Base,
+    ERC4626_morphoEthenaSteakhouseUsdc_Base:
+      erc4626VaultAddresses.morphoEthenaSteakhouseUsdc.mainnet.Base,
+    ERC4626_morphoSteakhouseHighYieldUsdcEdition_Base:
+      erc4626VaultAddresses.morphoSteakhouseHighYieldUsdcEdition.mainnet.Base,
+    ERC4626_morphoGauntletUsdcPrimeV2_Base:
+      erc4626VaultAddresses.morphoGauntletUsdcPrimeV2.mainnet.Base,
+    ERC4626_morphoGauntletUsdcFrontier_Base:
+      erc4626VaultAddresses.morphoGauntletUsdcFrontier.mainnet.Base,
+    merkleDistributor: merkleDistributorAddresses.mainnet.Base,
   },
 };
 harden(mainnetContracts);

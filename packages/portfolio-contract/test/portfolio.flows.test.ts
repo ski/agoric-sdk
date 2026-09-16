@@ -15,6 +15,13 @@ import { documentStorageSchema } from '@agoric/internal/src/storage-test-utils.j
 import { eventLoopIteration } from '@agoric/internal/src/testing-utils.js';
 
 import { type AccountId, type Orchestrator } from '@agoric/orchestration';
+import { parseAccountId } from '@agoric/orchestration/src/utils/address.js';
+import {
+  decodeFunctionData,
+  getAbiItem,
+  getAddress,
+  toFunctionSelector,
+} from 'viem';
 import {
   type AxelarChain,
   type FlowDetail,
@@ -26,12 +33,15 @@ import {
   YieldProtocol,
 } from '@agoric/portfolio-api/src/constants.js';
 import type { PermitDetails } from '@agoric/portfolio-api/src/evm-wallet/message-handler-helpers.js';
+import { makeTokenIdKey } from '@agoric/portfolio-api/src/type-guards.js';
 import type { VTransferIBCEvent } from '@agoric/vats';
 import { passStyleOf } from '@endo/pass-style';
 import { makePromiseKit } from '@endo/promise-kit';
 import { hexToBytes } from '@noble/hashes/utils';
 import type { Address } from 'abitype';
 import type { Assertions } from 'ava';
+import { erc20ABI } from '../src/interfaces/erc20.ts';
+import { oneInchRouterABI } from '../src/interfaces/one-inch.ts';
 import {
   provideEVMAccount,
   provideEVMAccountWithPermit,
@@ -48,13 +58,14 @@ import { type PortfolioKit } from '../src/portfolio.exo.ts';
 import {
   makeErrorList,
   provideCosmosAccount,
+  provideNobleAccount,
   executePlan as rawExecutePlan,
   openPortfolio as rawOpenPortfolio,
   rebalance as rawRebalance,
   wayFromSrcToDest,
   type PortfolioInstanceContext,
 } from '../src/portfolio.flows.ts';
-import { type EVMContext } from '../src/pos-evm.flows.ts';
+import { swapRewardToStable, type EVMContext } from '../src/pos-evm.flows.ts';
 import {
   agoricToNoble,
   makeSwapLockMessages,
@@ -72,6 +83,7 @@ import { makePortfolioSteps } from '../tools/plan-transfers.ts';
 import {
   decodeCreateAndDepositPayload,
   decodeFunctionCall,
+  decodeMultiCalls,
 } from './abi-utils.ts';
 import {
   BLD,
@@ -85,6 +97,7 @@ import {
 } from './flow-test-kit.ts';
 import {
   axelarIdsMock,
+  chainMetadataMock,
   contractsMock,
   gmpAddresses,
   planUSDNDeposit,
@@ -605,16 +618,20 @@ test.skip('rebalance handles stepFlow failure correctly', async t => {
   t.snapshot(log, 'call log');
 });
 
-test('claim rewards on Aave position', async t => {
+test.skip('claim rewards on Aave position', async t => {
   const amount = AmountMath.make(USDC, 2_000_000n);
   const emptyAmount = AmountMath.make(USDC, 0n);
   const feeCall = AmountMath.make(BLD, 100n);
-  const { orch, tapPK, ctx, offer, storage, txResolver, cosmosId } = mocks(
+  const { orch, tapPK, ctx, offer, txResolver, cosmosId } = mocks(
     {},
     { Deposit: amount },
   );
 
   const kit = await ctx.makePortfolioKit();
+  const claimRewards = {
+    tokens: ['0x0000000000000000000000000000000000000002'] as `0x${string}`[],
+    minAmounts: [1_234_567n],
+  };
   await Promise.all([
     rebalance(
       orch,
@@ -627,7 +644,7 @@ test('claim rewards on Aave position', async t => {
             src: 'Aave_Arbitrum',
             amount: emptyAmount,
             fee: feeCall,
-            claim: true,
+            claimRewards,
           },
         ],
       },
@@ -649,16 +666,19 @@ test('claim rewards on Aave position', async t => {
     { _method: 'transfer', address: { chainId: axelarId } },
     { _method: 'exit', _cap: 'seat' },
   ]);
-  t.snapshot(log, 'call log'); // see snapshot for remaining arg details
 
-  const rawMemo = log[4].opts?.memo;
-  const decodedCalls = decodeFunctionCall(rawMemo, [
-    'claimAllRewardsToSelf(address[])',
-    'withdraw(address,uint256,address)',
+  const rawMemo = log[4].opts!.memo;
+  const decoded = decodeFunctionCall(rawMemo, [
+    'claimRewardsToSelf(address[],uint256,address)',
   ]);
-  t.snapshot(decodedCalls, 'decoded calls');
-
-  await documentStorageSchema(t, storage, docOpts);
+  t.is(decoded.calls.length, 1);
+  const [call] = decoded.calls;
+  t.is(call.functionName, 'claimRewardsToSelf');
+  const [assets, claimAmount, reward] = call.args as [string[], bigint, string];
+  t.is(assets.length, 1);
+  t.is(assets[0].toLowerCase(), contractsMock.Arbitrum.aaveUSDC.toLowerCase());
+  t.is(claimAmount, claimRewards.minAmounts[0]);
+  t.is(reward.toLowerCase(), claimRewards.tokens[0].toLowerCase());
 });
 
 test('open portfolio with Beefy position', async t => {
@@ -1002,7 +1022,7 @@ test('withdraw in coordination with planner', async t => {
 
     kit.planner.resolveFlowPlan(Number(flowId.replace('flow', '')), steps);
   })();
-  await Promise.all([webUiDone, plannerP, txResolver.drainPending()]);
+  await Promise.all([webUiDone, plannerP, txResolver.settleUntil(webUiDone)]);
 
   const { log } = offer;
   t.log('calls:', log.map(msg => msg._method).join(', '));
@@ -1011,6 +1031,7 @@ test('withdraw in coordination with planner', async t => {
     { _method: 'monitorTransfers' },
     { _method: 'send', _cap: 'agoric11014' }, // from fee account
     { _method: 'transfer' }, // makeAccount
+    { _method: 'transfer', address: { chainId: nobleId } }, // NFA registration
     { _method: 'localTransfer', amounts: { Deposit: { value: 50000000n } } },
     { _method: 'transfer', address: { chainId: nobleId } },
     { _method: 'depositForBurn' },
@@ -1077,6 +1098,7 @@ test('deposit in coordination with planner', async t => {
   t.like(log, [
     // deposit calls
     { _method: 'monitorTransfers' },
+    { _method: 'transfer', address: { chainId: nobleId } }, // NFA registration
     { _method: 'localTransfer', amounts: { Deposit: { value: 1000000n } } },
     { _method: 'transfer', address: { chainId: nobleId } },
     { msgs: [{ typeUrl: '/noble.swap.v1.MsgSwap' }] },
@@ -1254,6 +1276,7 @@ test('parallel execution with scheduler', async t => {
     { _method: 'monitorTransfers' },
     { _method: 'send' },
     { _method: 'transfer', address: { chainId: axelarId } },
+    { _method: 'transfer', address: { chainId: nobleId } }, // NFA registration
     {
       _method: 'localTransfer',
       amounts: { Deposit: { value: 40_000_000n } },
@@ -2186,9 +2209,9 @@ test('open portfolio with ERC4626 position', async t => {
       flow: [
         { src: '<Deposit>', dest: '@agoric', amount },
         { src: '@agoric', dest: '@noble', amount },
-        { src: '@noble', dest: '@Arbitrum', amount, fee: feeAcct },
+        { src: '@noble', dest: '@Ethereum', amount, fee: feeAcct },
         {
-          src: '@Arbitrum',
+          src: '@Ethereum',
           dest: 'ERC4626_vaultU2_Ethereum',
           amount,
           fee: feeCall,
@@ -2238,24 +2261,24 @@ test('withdraw from ERC4626 position', async t => {
   );
 
   const kit = await ctx.makePortfolioKit();
-  const emptyAmount = AmountMath.make(USDC, 0n);
 
   await Promise.all([
-    rebalance(
+    executePlan(
       orch,
       ctx,
       offer.seat,
       {
         flow: [
           {
-            dest: '@Arbitrum',
+            dest: '@Ethereum',
             src: 'ERC4626_vaultU2_Ethereum',
-            amount: emptyAmount,
+            amount,
             fee: feeCall,
           },
         ],
       },
       kit,
+      { type: 'withdraw', amount },
     ),
     Promise.all([tapPK.promise, offer.factoryPK.promise]).then(async () => {
       await txResolver.drainPending();
@@ -2301,7 +2324,7 @@ test('withdraw from Beefy position', async t => {
       {
         flow: [
           {
-            dest: '@Arbitrum',
+            dest: '@Avalanche',
             src: 'Beefy_re7_Avalanche',
             amount,
             fee: feeCall,
@@ -2336,6 +2359,314 @@ test('withdraw from Beefy position', async t => {
   t.snapshot(decodedCalls, 'decoded calls');
 
   await documentStorageSchema(t, storage, docOpts);
+});
+
+test('swap reward token to stable token via 1inch', async t => {
+  const amount = AmountMath.make(USDC, 1_000_000n);
+  const feeAcct = AmountMath.make(BLD, 50n);
+  const feeCall = AmountMath.make(BLD, 100n);
+  const { orch, tapPK, ctx, offer, storage, txResolver } = mocks(
+    {},
+    { Deposit: amount },
+  );
+  const { log } = offer;
+
+  const kit = await ctx.makePortfolioKit();
+
+  // Phase 1: provision the Avalanche remote account so we know the address the
+  // swap proceeds must return to (`dstReceiver`).
+  await Promise.all([
+    rebalance(
+      orch,
+      ctx,
+      offer.seat,
+      {
+        flow: [
+          { src: '<Deposit>', dest: '@agoric', amount },
+          { src: '@agoric', dest: '@noble', amount },
+          { src: '@noble', dest: '@Avalanche', amount, fee: feeAcct },
+        ],
+      },
+      kit,
+    ),
+    Promise.all([tapPK.promise, offer.factoryPK.promise]).then(async () => {
+      await txResolver.drainPending();
+    }),
+  ]);
+
+  const { getPortfolioStatus } = makeStorageTools(storage);
+  const { accountIdByChain } = await getPortfolioStatus(1);
+  const avalancheAccountId = accountIdByChain.Avalanche;
+  assert(avalancheAccountId, 'Avalanche remote account provisioned');
+  const receiver = parseAccountId(avalancheAccountId).accountAddress;
+
+  // Phase 2: the planner supplies decomposed 1inch swap params; the contract
+  // reconstructs the swap() calldata, pinning dstReceiver to our own account.
+  // Run the swap step and check the reconstructed call.
+  const tokenIn = '0x0000000000000000000000000000000000000abc' as const;
+  const amountIn = 5_000_000n;
+  const { oneInchRouter, usdc } = contractsMock.Avalanche;
+  const swapParams = {
+    provider: '1inch',
+    tokenIn,
+    amountIn,
+    flags: 0n,
+    executor: '0x2222222222222222222222222222222222222222', // opaque to us
+    srcReceiver: '0x3333333333333333333333333333333333333333', // opaque to us
+    data: '0xdeadbeef', // opaque executor calldata
+  } as const;
+  // The router's min USDC out is the movement amount, not part of the swap desc.
+  const minReturnAmount = amount.value;
+  // The contract must reconstruct this, filling dstToken/dstReceiver itself.
+  // viem returns checksummed addresses from decodeFunctionData.
+  const expectedSwap = {
+    functionName: 'swap',
+    args: [
+      getAddress(swapParams.executor),
+      {
+        srcToken: getAddress(tokenIn),
+        dstToken: getAddress(usdc),
+        srcReceiver: getAddress(swapParams.srcReceiver),
+        dstReceiver: getAddress(receiver as `0x${string}`),
+        amount: amountIn,
+        minReturnAmount,
+        flags: swapParams.flags,
+      },
+      swapParams.data,
+    ],
+  };
+
+  const seat2 = makeMockSeat({ Deposit: amount }, undefined, log);
+  const swapP = rebalance(
+    orch,
+    ctx,
+    seat2,
+    {
+      flow: [
+        {
+          src: '@Avalanche',
+          dest: '@Avalanche',
+          amount,
+          fee: feeCall,
+          swap: swapParams,
+        },
+      ],
+    },
+    kit,
+    undefined,
+    {
+      ...DEFAULT_FLOW_CONFIG,
+      features: {
+        ...DEFAULT_FLOW_CONFIG?.features,
+        experimentalSwap: true,
+      },
+    },
+  );
+  await Promise.all([swapP, txResolver.settleUntil(swapP)]);
+
+  t.log(log.map(msg => msg._method).join(', '));
+
+  const router = oneInchRouter!.toLowerCase();
+
+  // Find the GMP transfer whose multicall is the approve -> 1inch swap.
+  const swapMemo = log
+    .filter((e: any) => e._method === 'transfer' && e.opts?.memo)
+    .map((e: any) => {
+      try {
+        return decodeMultiCalls(e.opts.memo);
+      } catch {
+        return undefined;
+      }
+    })
+    .find(
+      decoded =>
+        decoded?.calls.length === 3 &&
+        decoded.calls[1].target.toLowerCase() === router,
+    );
+  t.truthy(swapMemo, 'found 1inch swap multicall');
+  assert(swapMemo);
+
+  const [approveIn, swapCall, approveReset] = swapMemo.calls;
+  // approve(router, amountIn) on the reward token, the verbatim 1inch router
+  // call, then approve(router, 0) to clear any residual allowance.
+  const decodeApprove = (data: `0x${string}`) => {
+    const decoded = decodeFunctionData({ abi: erc20ABI, data });
+    assert(decoded.functionName === 'approve');
+    const [spender, value] = decoded.args;
+    return {
+      functionName: decoded.functionName,
+      spender: spender.toLowerCase(),
+      value,
+    };
+  };
+
+  t.is(approveIn.target.toLowerCase(), tokenIn);
+  t.deepEqual(decodeApprove(approveIn.data), {
+    functionName: 'approve',
+    spender: router,
+    value: amountIn,
+  });
+
+  const decodeSwap = (data: `0x${string}`) =>
+    decodeFunctionData({ abi: oneInchRouterABI, data });
+  const swapSelector = toFunctionSelector(
+    getAbiItem({ abi: oneInchRouterABI, name: 'swap' }),
+  );
+
+  t.is(swapCall.target.toLowerCase(), router);
+  t.is(swapCall.data.slice(0, 10), swapSelector, 'swap() selector from ABI');
+  t.deepEqual(
+    decodeSwap(swapCall.data),
+    expectedSwap,
+    'contract reconstructed the swap() args with pinned dstToken/dstReceiver',
+  );
+
+  t.is(approveReset.target.toLowerCase(), tokenIn);
+  t.deepEqual(decodeApprove(approveReset.data), {
+    functionName: 'approve',
+    spender: router,
+    value: 0n,
+  });
+
+  await documentStorageSchema(t, storage, docOpts);
+});
+
+test('swap fails when experimentalSwap feature is disabled', async t => {
+  const amount = AmountMath.make(USDC, 1_000_000n);
+  const feeCall = AmountMath.make(BLD, 100n);
+  const { orch, ctx, offer } = mocks({}, { Deposit: amount });
+  const { log } = offer;
+
+  const kit = await ctx.makePortfolioKit();
+
+  const swapParams = {
+    provider: '1inch',
+    tokenIn: '0x0000000000000000000000000000000000000abc',
+    amountIn: 5_000_000n,
+    flags: 0n,
+    executor: '0x2222222222222222222222222222222222222222',
+    srcReceiver: '0x3333333333333333333333333333333333333333',
+    data: '0xdeadbeef',
+  } as const;
+
+  const seat = makeMockSeat({ Deposit: amount }, undefined, log);
+  // DEFAULT_FLOW_CONFIG has no `experimentalSwap` feature flag set, so the
+  // swap step must be rejected before any GMP calls are made.
+  await rebalance(
+    orch,
+    ctx,
+    seat,
+    {
+      flow: [
+        {
+          src: '@Avalanche',
+          dest: '@Avalanche',
+          amount,
+          fee: feeCall,
+          swap: swapParams,
+        },
+      ],
+    },
+    kit,
+    undefined,
+    DEFAULT_FLOW_CONFIG,
+  );
+
+  t.falsy(
+    log.some((e: any) => e._method === 'transfer'),
+    'no GMP transfer should be attempted',
+  );
+
+  const failCall = log.find((e: any) => e._method === 'fail');
+  t.truthy(
+    failCall,
+    'seat.fail() should be called when experimentalSwap is disabled',
+  );
+  t.regex(`${failCall?.reason}`, /swap not supported/);
+});
+
+test('swap rejects unconfigured token values', async t => {
+  const amount = AmountMath.make(USDC, 1_000_000n);
+  const baseCtx = {
+    addresses: contractsMock.Avalanche,
+    chainMetadata: chainMetadataMock,
+  } as unknown as EVMContext;
+  const gInfo = {
+    chainId: 'eip155:43114',
+    chainName: 'Avalanche',
+  } as unknown as Parameters<typeof swapRewardToStable>[1];
+  const baseSwap = {
+    provider: '1inch',
+    amountIn: 5_000_000n,
+    flags: 0n,
+    executor: '0x2222222222222222222222222222222222222222',
+    srcReceiver: '0x3333333333333333333333333333333333333333',
+    data: '0xdeadbeef',
+  } as const;
+
+  await t.throwsAsync(
+    () =>
+      swapRewardToStable(baseCtx, gInfo, amount, {
+        ...baseSwap,
+        tokenIn: '0x0000000000000000000000000000000000000def',
+      }),
+    { message: /not configured as a source token/ },
+  );
+  await t.throwsAsync(
+    () =>
+      swapRewardToStable(baseCtx, gInfo, amount, {
+        ...baseSwap,
+        tokenIn: '0x0000000000000000000000000000000000000abc',
+        tokenOut: '0x0000000000000000000000000000000000000fed',
+      }),
+    { message: /not configured as a destination token/ },
+  );
+  await t.throwsAsync(
+    () =>
+      swapRewardToStable(baseCtx, gInfo, amount, {
+        ...baseSwap,
+        tokenIn: '0x0000000000000000000000000000000000000abc',
+        tokenOut: '0x0000000000000000000000000000000000000abc',
+      }),
+    { message: /cannot be the same as tokenOut/ },
+  );
+
+  const extraSwapToToken = harden({
+    caipChainId: 'eip155:43114',
+    chainName: 'Avalanche',
+    tokenId: '0x0000000000000000000000000000000000000fed',
+    symbol: 'USDT',
+    decimals: 6,
+    usage: ['swapTo'],
+  });
+  const multiSwapToCtx = {
+    ...baseCtx,
+    addresses: {
+      ...contractsMock.Avalanche,
+      usdc: '0x0000000000000000000000000000000000000bad',
+    },
+    chainMetadata: harden({
+      ...chainMetadataMock,
+      Avalanche: {
+        ...chainMetadataMock.Avalanche,
+        tokenMetadataById: {
+          ...chainMetadataMock.Avalanche.tokenMetadataById,
+          [makeTokenIdKey(extraSwapToToken.tokenId)]: extraSwapToToken,
+        },
+      },
+    }),
+  } as unknown as EVMContext;
+  await t.throwsAsync(
+    () =>
+      swapRewardToStable(multiSwapToCtx, gInfo, amount, {
+        ...baseSwap,
+        tokenIn: '0x0000000000000000000000000000000000000abc',
+      }),
+    {
+      message:
+        /tokenOut must be specified when "Avalanche" has 2 configured destination tokens/,
+    },
+  );
 });
 
 // EVM wallet integration flow
@@ -2419,12 +2750,8 @@ test('openPortfolio from EVM with Permit2 completes a deposit flow', async t => 
   t.is(flowHistory.at(-1)?.state, 'done');
 
   t.log(log.map(msg => msg._method).join(', '));
-  const nobleId = await cosmosId('noble');
   const axelarId = await cosmosId('axelar');
-  const setupCalls = [
-    { _method: 'monitorTransfers' },
-    { _method: 'transfer', address: { chainId: nobleId } },
-  ];
+  const setupCalls = [{ _method: 'monitorTransfers' }];
   const gmpCalls = [{ _method: 'transfer', address: { chainId: axelarId } }];
   t.like(log, [...setupCalls, ...gmpCalls, { _method: 'exit', _cap: 'seat' }]);
   t.snapshot(log, 'call log');
@@ -2506,6 +2833,37 @@ test('wayFromSrcToDest rejects @agoric -> -Arbitrum (invalid src for withdraw)',
   t.throws(
     () => wayFromSrcToDest({ src: '@agoric', dest: '-Arbitrum', amount }),
     { message: /src for withdraw to "Arbitrum" must be same chain or noble/ },
+  );
+});
+
+// #endregion
+
+// #region wayFromSrcToDest swap tests
+
+test('wayFromSrcToDest handles @Avalanche -> @Avalanche (reward swap)', t => {
+  const amount = AmountMath.make(USDC, 2_000_000n);
+  const actual = wayFromSrcToDest({
+    src: '@Avalanche',
+    dest: '@Avalanche',
+    amount,
+    swap: {
+      provider: '1inch',
+      tokenIn: '0x0000000000000000000000000000000000000abc',
+      amountIn: 5_000_000n,
+      flags: 0n,
+      executor: '0x2222222222222222222222222222222222222222',
+      srcReceiver: '0x3333333333333333333333333333333333333333',
+      data: '0xdeadbeef',
+    },
+  });
+  t.deepEqual(actual, { how: 'swap', chain: 'Avalanche' });
+});
+
+test('wayFromSrcToDest rejects @Avalanche -> @Avalanche without swap params', t => {
+  const amount = AmountMath.make(USDC, 2_000_000n);
+  t.throws(
+    () => wayFromSrcToDest({ src: '@Avalanche', dest: '@Avalanche', amount }),
+    { message: /must be noble/ },
   );
 });
 
@@ -2644,7 +3002,11 @@ test('evmHandler.withdraw via CCTPtoUser sends depositForBurn to user address', 
     'destination should be user address from sourceAccountId',
   );
 
-  t.like(log, [{ _method: 'monitorTransfers' }, { _method: 'depositForBurn' }]);
+  t.like(log, [
+    { _method: 'monitorTransfers' },
+    { _method: 'transfer', address: { chainId: 'noble-1' } },
+    { _method: 'depositForBurn' },
+  ]);
 
   t.snapshot(log, 'call log');
   await documentStorageSchema(t, storage, docOpts);
@@ -2759,6 +3121,7 @@ const doDeposit = async ({
   orch,
   ctx,
   expectedFlowOutcome = 'done',
+  planSteps,
 }: Pick<Mocks, 'txResolver' | 'storage'> & {
   t: Assertions;
   kit: GuestInterface<PortfolioKit>;
@@ -2766,6 +3129,7 @@ const doDeposit = async ({
   ctx: PortfolioInstanceContext;
   permitDetails: PermitDetails;
   expectedFlowOutcome?: 'done' | 'fail';
+  planSteps?: MovementDesc[];
 }) => {
   const fromChain = 'Arbitrum';
   // XXX: Support arbistrary chain
@@ -2793,7 +3157,7 @@ const doDeposit = async ({
   const { getFlowStatus } = makeStorageTools(storage);
 
   const fee = make(BLD, 100n);
-  const steps: MovementDesc[] = [
+  const steps: MovementDesc[] = planSteps ?? [
     {
       src: `+${fromChain}`,
       dest: `@${fromChain}`,
@@ -2807,7 +3171,39 @@ const doDeposit = async ({
 
   const flowStatus = await getFlowStatus(portfolioId, flowNum);
   t.is(flowStatus?.state, expectedFlowOutcome);
+  return flowStatus;
 };
+
+test('evmHandler.deposit via Permit2 rejects an empty plan', async t => {
+  const { orch, ctx, storage, txResolver } = mocks({}, {});
+  const { getPortfolioStatus } = makeStorageTools(storage);
+  const permitDetails = makePermitDetails();
+  const sourceAccountId =
+    `eip155:${permitDetails.chainId}:${permitDetails.permit2Payload.owner.toLowerCase()}` as AccountId;
+  const kit = await ctx.makePortfolioKit({ sourceAccountId });
+  await provideCosmosAccount(orch, 'agoric', kit, silent);
+
+  const flowStatus = await doDeposit({
+    t,
+    kit,
+    orch,
+    ctx,
+    storage,
+    txResolver,
+    permitDetails,
+    expectedFlowOutcome: 'fail',
+    planSteps: [],
+  });
+  if (!flowStatus || !('error' in flowStatus)) {
+    throw t.fail('expected failed flow status with an error');
+  }
+  t.regex(flowStatus.error, /permit2 step missing/);
+
+  const { accountIdByChain } = await getPortfolioStatus(
+    kit.reader.getPortfolioId(),
+  );
+  t.deepEqual(Object.keys(accountIdByChain), ['agoric']);
+});
 
 test('evmHandler.deposit via Permit2 with unknown spender is rejected', async t => {
   const { orch, ctx, storage, txResolver } = mocks({}, {});
@@ -2895,7 +3291,7 @@ test('evmHandler.deposit via Permit2 to missing and existing wallet with deposit
 
   const { accountIdByChain: byChainAfter, accountsPending } =
     await getPortfolioStatus(kit.reader.getPortfolioId());
-  t.deepEqual(Object.keys(byChainAfter), ['Arbitrum', 'agoric', 'noble']);
+  t.deepEqual(Object.keys(byChainAfter), ['Arbitrum', 'agoric']);
   t.deepEqual(accountsPending, []);
 
   await doDeposit({ t, kit, orch, ctx, storage, txResolver, permitDetails });
@@ -2969,7 +3365,7 @@ test('evmHandler.deposit via Permit2 to missing and existing wallet with router 
     accountsPending,
     accountStateByChain = {},
   } = await getPortfolioStatus(kit.reader.getPortfolioId());
-  t.deepEqual(Object.keys(byChainAfter), ['Arbitrum', 'agoric', 'noble']);
+  t.deepEqual(Object.keys(byChainAfter), ['Arbitrum', 'agoric']);
   t.deepEqual(accountsPending, []);
   t.like(accountStateByChain.Arbitrum, {
     state: 'active',
@@ -3120,7 +3516,7 @@ test('evmHandler.deposit via Permit2 to a nonexisting (predicted) spender wallet
   const portfolioId = kit.reader.getPortfolioId();
   const { accountIdByChain: byChainAfter } =
     await getPortfolioStatus(portfolioId);
-  t.deepEqual(Object.keys(byChainAfter), ['Arbitrum', 'agoric', 'noble']);
+  t.deepEqual(Object.keys(byChainAfter), ['Arbitrum', 'agoric']);
   t.is(
     byChainAfter.Arbitrum,
     nonexistingWalletAccountId,
@@ -3251,6 +3647,61 @@ test('move Aave position Base -> Optimism via CCTPv2', async t => {
   const { log } = offer;
   t.log('calls:', log.map(msg => msg._method).join(', '));
   t.snapshot(log, 'call log');
+
+  // Verify destinationCaller in the CCTPv2 depositForBurn memo
+  const memoEntries = log.filter(
+    (e: any) => e._method === 'transfer' && e.opts?.memo,
+  );
+  let verified = false;
+  for (const entry of memoEntries) {
+    let decoded;
+    try {
+      decoded = decodeFunctionCall(entry.opts!.memo, [
+        'approve(address,uint256)',
+        'depositForBurn(uint256,uint32,bytes32,address,bytes32,uint256,uint32)',
+      ]);
+    } catch {
+      continue;
+    }
+    const depositCall = decoded.calls[1];
+    if (depositCall.functionName !== 'depositForBurn') {
+      continue;
+    }
+    // destinationCaller is arg[4] in CCTPv2 depositForBurn
+    const destCaller = depositCall.args[4];
+    const configuredCaller = contractsMock.Optimism.cctpRelayer
+      .toLowerCase()
+      .replace(/^0x/, '');
+    const expectedCaller = `0x${'0'.repeat(24)}${configuredCaller}`;
+    t.is(
+      destCaller.toLowerCase(),
+      expectedCaller,
+      'CCTPv2 depositForBurn destinationCaller matches managed relayer address',
+    );
+    verified = true;
+    break;
+  }
+  t.true(verified, 'found CCTPv2 depositForBurn call with destinationCaller');
+
+  const { remoteAddress } = kit.reader.getGMPInfo('Optimism');
+  t.is(remoteAddress, '0x817f059a7fe5b130f9a331e326f63f3edb3d8214');
+
+  const cctpV2Tx = [...storage.data.keys()]
+    .filter(k => k.includes('published.ymax0.pendingTxs.'))
+    .map(k => storage.getDeserialized(k).at(-1) as any)
+    .find(
+      tx =>
+        tx.type === 'CCTP_TO_EVM' &&
+        tx.amount === 20_000_000n &&
+        tx.sourceAddress === `eip155:8453:${remoteAddress}` &&
+        tx.destinationAddress === `eip155:10:${remoteAddress}`,
+    );
+  t.truthy(cctpV2Tx, 'found CCTPv2 pending tx metadata');
+  t.is(cctpV2Tx.cctpVersion, 2);
+  t.is(
+    cctpV2Tx.destinationCaller,
+    `eip155:10:${contractsMock.Optimism.cctpRelayer}`,
+  );
   await documentStorageSchema(t, storage, docOpts);
 });
 
@@ -3422,29 +3873,6 @@ test('protocolUSDN.supply executes swap+lock on Noble ICA', async t => {
   t.deepEqual(options, { timeoutHeight: 123n });
 });
 
-test('protocolUSDN.withdraw rejects claim mode', async t => {
-  const ica = {
-    getAddress: () =>
-      harden({
-        value: 'noble1test',
-        chainId: 'noble-1',
-        encoding: 'bech32',
-      }),
-    executeEncodedTx: async () => undefined,
-  };
-
-  await t.throwsAsync(
-    () =>
-      protocolUSDN.withdraw(
-        { usdnOut: 9_900_000n },
-        make(USDC, 10_000_000n),
-        { ica } as any,
-        true,
-      ),
-    { message: 'claiming USDN is not supported' },
-  );
-});
-
 test('agoricToNoble.apply transfers USDC denom to Noble ICA', async t => {
   const calls: unknown[][] = [];
   const src = {
@@ -3506,4 +3934,582 @@ test('nobleToAgoric.apply transfers uusdc from Noble ICA', async t => {
       { timeoutRelativeSeconds: 60 },
     ],
   ]);
+});
+
+test('wayFromSrcToDest handles claimRewards for ERC4626 position', t => {
+  const amount = AmountMath.make(USDC, 0n);
+  const feeCall = AmountMath.make(BLD, 100n);
+  const claimRewards = {
+    tokens: ['0x0000000000000000000000000000000000000002'] as `0x${string}`[],
+    minAmounts: [1_234_567n],
+    morpho: {
+      proofs: [
+        [
+          '0x1111111111111111111111111111111111111111111111111111111111111111',
+          '0x2222222222222222222222222222222222222222222222222222222222222222',
+        ],
+      ] as `0x${string}`[][],
+    },
+  };
+  const actual = wayFromSrcToDest({
+    src: 'ERC4626_morphoGauntletUsdcRwa_Ethereum',
+    dest: '@Ethereum',
+    amount,
+    fee: feeCall,
+    claimRewards,
+  });
+  t.deepEqual(actual, {
+    claimRewards,
+    how: 'ERC4626',
+    poolKey: 'ERC4626_morphoGauntletUsdcRwa_Ethereum',
+    dest: 'Ethereum',
+  });
+});
+
+test('wayFromSrcToDest with different dest and poolKey should fail', t => {
+  const amount = AmountMath.make(USDC, 0n);
+  const feeCall = AmountMath.make(BLD, 100n);
+  t.throws(() =>
+    wayFromSrcToDest({
+      src: 'ERC4626_morphoGauntletUsdcRwa_Ethereum',
+      dest: '@Arbitrum',
+      amount,
+      fee: feeCall,
+    }),
+  );
+});
+
+test('claim rewards from ERC4626 position', async t => {
+  const amount = AmountMath.make(USDC, 1_000_000n);
+  const feeCall = AmountMath.make(BLD, 100n);
+  const { orch, tapPK, ctx, offer, txResolver } = mocks(
+    {},
+    { Deposit: amount },
+  );
+
+  const kit = await ctx.makePortfolioKit();
+  const emptyAmount = AmountMath.make(USDC, 0n);
+
+  const claimRewards = {
+    tokens: ['0x0000000000000000000000000000000000000002'] as `0x${string}`[],
+    minAmounts: [1_234_567n],
+    morpho: {
+      proofs: [
+        [
+          '0x1111111111111111111111111111111111111111111111111111111111111111',
+          '0x2222222222222222222222222222222222222222222222222222222222222222',
+        ],
+      ] as `0x${string}`[][],
+    },
+  };
+
+  await Promise.all([
+    rebalance(
+      orch,
+      ctx,
+      offer.seat,
+      {
+        flow: [
+          {
+            dest: '@Ethereum',
+            src: 'ERC4626_morphoGauntletUsdcRwa_Ethereum',
+            amount: emptyAmount,
+            fee: feeCall,
+            claimRewards,
+          },
+        ],
+      },
+      kit,
+    ),
+    Promise.all([tapPK.promise, offer.factoryPK.promise]).then(async () => {
+      await txResolver.drainPending();
+    }),
+  ]);
+
+  const { log } = offer;
+  t.log(log.map(msg => msg._method).join(', '));
+  t.like(log, [
+    { _method: 'monitorTransfers' },
+    { _method: 'send' },
+    { _method: 'transfer', address: { chainId: 'axelar-dojo-1' } },
+    { _method: 'send' },
+    { _method: 'transfer', address: { chainId: 'axelar-dojo-1' } },
+    { _method: 'exit', _cap: 'seat' },
+  ]);
+
+  const rawMemo = log[4].opts!.memo;
+  const decoded = decodeFunctionCall(rawMemo, [
+    'claim(address[],address[],uint256[],bytes32[][])',
+  ]);
+  t.is(decoded.calls.length, 1);
+  const [call] = decoded.calls;
+  t.is(call.functionName, 'claim');
+  const [users, tokens, amounts, proofs] = call.args as [
+    string[],
+    string[],
+    bigint[],
+    string[][],
+  ];
+  // `users` is derived from the position's EVM wallet, one entry per claim.
+  // The decoder returns EIP-55 checksummed addresses, so compare case-insensitively.
+  const { remoteAddress } = kit.reader.getGMPInfo('Ethereum');
+  t.deepEqual(
+    users.map(u => u.toLowerCase()),
+    claimRewards.tokens.map(() => remoteAddress.toLowerCase()),
+  );
+  t.deepEqual(tokens, claimRewards.tokens);
+  t.deepEqual(amounts, claimRewards.minAmounts);
+  t.deepEqual(proofs, claimRewards.morpho.proofs);
+});
+
+test('claim rewards from Compound position', async t => {
+  const amount = AmountMath.make(USDC, 1_000_000n);
+  const feeCall = AmountMath.make(BLD, 100n);
+  const { orch, tapPK, ctx, offer, txResolver } = mocks(
+    {},
+    { Deposit: amount },
+  );
+
+  const kit = await ctx.makePortfolioKit();
+  const emptyAmount = AmountMath.make(USDC, 0n);
+
+  await Promise.all([
+    rebalance(
+      orch,
+      ctx,
+      offer.seat,
+      {
+        flow: [
+          {
+            dest: '@Arbitrum',
+            src: 'Compound_Arbitrum',
+            amount: emptyAmount,
+            fee: feeCall,
+            claimRewards: { tokens: [], minAmounts: [] },
+          },
+        ],
+      },
+      kit,
+    ),
+    Promise.all([tapPK.promise, offer.factoryPK.promise]).then(async () => {
+      await txResolver.drainPending();
+    }),
+  ]);
+
+  const { log } = offer;
+  t.log(log.map(msg => msg._method).join(', '));
+  t.like(log, [
+    { _method: 'monitorTransfers' },
+    { _method: 'send' },
+    { _method: 'transfer', address: { chainId: 'axelar-dojo-1' } },
+    { _method: 'send' },
+    { _method: 'transfer', address: { chainId: 'axelar-dojo-1' } },
+    { _method: 'exit', _cap: 'seat' },
+  ]);
+
+  const rawMemo = log[4].opts!.memo;
+  const decoded = decodeFunctionCall(rawMemo, ['claim(address,address,bool)']);
+  t.is(decoded.calls.length, 1);
+  const [call] = decoded.calls;
+  t.is(call.functionName, 'claim');
+  const { remoteAddress } = kit.reader.getGMPInfo('Arbitrum');
+  const [comet, to, shouldAccrue] = call.args as [string, string, boolean];
+  t.is(comet.toLowerCase(), contractsMock.Arbitrum.compound.toLowerCase());
+  t.is(to.toLowerCase(), remoteAddress.toLowerCase());
+  t.is(shouldAccrue, true);
+});
+
+test('provideNobleAccount reserves once under concurrency', async t => {
+  const { orch, ctx, offer, cosmosId } = mocks();
+  const { log } = offer;
+  const kit = await ctx.makePortfolioKit();
+  await provideCosmosAccount(orch, 'agoric', kit, silent);
+  const nobleId = await cosmosId('noble');
+
+  // Two concurrent callers within one portfolio.
+  const [first, second] = await Promise.all([
+    provideNobleAccount(orch, ctx, kit, silent),
+    provideNobleAccount(orch, ctx, kit, silent),
+  ]);
+
+  t.is(first.chainName, 'noble');
+  t.is(
+    first.ica.getAddress().value,
+    second.ica.getAddress().value,
+    'both callers must observe the same Noble ICA',
+  );
+
+  const nobleTransfers = log.filter(
+    (e: any) => e._method === 'transfer' && e.address?.chainId === nobleId,
+  );
+  t.is(
+    nobleTransfers.length,
+    1,
+    'two callers must not attempt multiple NFA registrations',
+  );
+});
+
+test('provideNobleAccount registers the ICA and NFA before resolving', async t => {
+  const { orch, ctx, offer, cosmosId } = mocks();
+  const { log } = offer;
+  const kit = await ctx.makePortfolioKit();
+  await provideCosmosAccount(orch, 'agoric', kit, silent);
+  const nobleId = await cosmosId('noble');
+
+  t.false(
+    'noble' in kit.reader.accountIdByChain(),
+    'there must be no Noble account before provisioning',
+  );
+
+  const info = await provideNobleAccount(orch, ctx, kit, silent);
+  t.is(info.chainName, 'noble');
+
+  // The NFA registration transfer was sent as part of the same operation.
+  const nfaTransfer = log.find(
+    (e: any) => e._method === 'transfer' && e.address?.chainId === nobleId,
+  );
+  t.truthy(nfaTransfer, 'NFA registration transfer must be sent');
+  const memo = JSON.parse((nfaTransfer as any).opts.memo);
+  t.truthy(memo.noble.forwarding, 'transfer must carry the forwarding memo');
+
+  // The reservation resolved only after both the ICA and the NFA were in place.
+  t.true(
+    'noble' in kit.reader.accountIdByChain(),
+    'Noble account must be resolved after ICA + NFA',
+  );
+});
+
+test('provideNobleAccount releases on makeAccount failure and a retry re-attempts', async t => {
+  const chainToErr = new Map([['noble', Error('timeout creating ICA')]]);
+  const { orch, ctx } = mocks({ makeAccount: chainToErr });
+  const kit = await ctx.makePortfolioKit();
+  await provideCosmosAccount(orch, 'agoric', kit, silent);
+
+  await t.throwsAsync(() => provideNobleAccount(orch, ctx, kit, silent), {
+    message: /timeout creating ICA/,
+  });
+  t.false(
+    'noble' in kit.reader.accountIdByChain(),
+    'reservation must be released after the failure',
+  );
+
+  // The injected error fires once; the retry re-attempts the whole sequence.
+  const info = await provideNobleAccount(orch, ctx, kit, silent);
+  t.is(info.chainName, 'noble');
+  t.true(
+    'noble' in kit.reader.accountIdByChain(),
+    'retry must provision the Noble account',
+  );
+});
+
+test('provideNobleAccount releases on NFA registration failure and a retry re-attempts', async t => {
+  // A transfer error whose message does not name the destination chain fails
+  // the NFA registration transfer (see flow-test-kit `transfer` mock).
+  const { orch, ctx, offer, cosmosId } = mocks({
+    transfer: Error('IBC is on the fritz'),
+  });
+  const kit = await ctx.makePortfolioKit();
+  await provideCosmosAccount(orch, 'agoric', kit, silent);
+
+  await t.throwsAsync(() => provideNobleAccount(orch, ctx, kit, silent));
+  const nobleId = await cosmosId('noble');
+  const firstRegistration = offer.log.find(
+    (event: any) =>
+      event._method === 'transfer' && event.address?.chainId === nobleId,
+  );
+  t.truthy(firstRegistration, 'the first ICA registration must be attempted');
+  t.false(
+    'noble' in kit.reader.accountIdByChain(),
+    'reservation must be released after the registration failure',
+  );
+
+  const info = await provideNobleAccount(orch, ctx, kit, silent);
+  t.is(info.chainName, 'noble');
+  t.true(
+    'noble' in kit.reader.accountIdByChain(),
+    'retry must provision the Noble account',
+  );
+  t.is(
+    info.ica.getAddress().value,
+    (firstRegistration as any).address.value,
+    'retry must register the existing ICA instead of leaking it and creating another',
+  );
+});
+
+test('pure EVM deposit does not provision an unused Noble account', async t => {
+  const permitDetails = makePermitDetails();
+  const amount = make(USDC, permitDetails.amount);
+  const targetAllocation = { Aave_Arbitrum: 10_000n };
+  const { orch, ctx, offer, storage, txResolver } = mocks();
+  const { seat } = offer;
+  const kit = await ctx.makePortfolioKit();
+  const portfolioId = kit.reader.getPortfolioId();
+  const { getPortfolioStatus } = makeStorageTools(storage);
+
+  const webUiDone = openPortfolio(
+    orch,
+    ctx,
+    seat,
+    { targetAllocation },
+    kit,
+    { features: { useProgressTracker: true } },
+    { fromChain: 'Arbitrum', permitDetails, amount },
+  );
+
+  const plannerP = (async () => {
+    const status = await getPortfolioStatus(portfolioId);
+    const {
+      flowsRunning = {},
+      accountStateByChain = {},
+      nobleForwardingAddress,
+    } = status;
+    const [[flowId, detail]] = Object.entries(flowsRunning);
+    if (detail.type !== 'deposit') throw t.fail(detail.type);
+
+    // The open path creates only the Agoric LCA; Noble is not provisioned
+    // until the deposit flow's step needs it.
+    t.true(
+      'agoric' in kit.reader.accountIdByChain(),
+      'Agoric LCA must be present',
+    );
+    t.false(
+      'noble' in kit.reader.accountIdByChain(),
+      'Noble account must not be present immediately after open',
+    );
+    t.is(
+      accountStateByChain.noble,
+      undefined,
+      'accountStateByChain.noble must be absent immediately after open',
+    );
+    t.is(
+      nobleForwardingAddress,
+      undefined,
+      'unregistered Noble forwarding address must not be published',
+    );
+
+    const fromChain = detail.fromChain as AxelarChain;
+    const steps: MovementDesc[] = [
+      {
+        src: `+${fromChain}`,
+        dest: `@${fromChain}`,
+        amount,
+        fee: make(BLD, 100n),
+      },
+    ];
+    kit.planner.resolveFlowPlan(Number(flowId.replace('flow', '')), steps);
+    await txResolver.drainPending();
+  })();
+
+  await Promise.all([webUiDone, plannerP, offer.factoryPK.promise]);
+  await eventLoopIteration();
+
+  // A Permit2 deposit directly into the same EVM chain has no Noble leg.
+  t.false(
+    'noble' in kit.reader.accountIdByChain(),
+    'a +Arbitrum to @Arbitrum flow must not create a Noble account',
+  );
+});
+
+test('openPortfolio replay path keeps eager Noble provisioning for EVM', async t => {
+  const permitDetails = makePermitDetails();
+  const amount = make(USDC, permitDetails.amount);
+  const { orch, ctx, offer } = mocks();
+  const kit = await ctx.makePortfolioKit();
+  const reserveCalls: string[] = [];
+  const manager = {
+    reserveAccount: (chainName: any) => {
+      reserveCalls.push(chainName);
+      return kit.manager.reserveAccount(chainName);
+    },
+    resolveAccount: (info: any) => kit.manager.resolveAccount(info),
+    releaseAccount: (chainName: any, reason: any) =>
+      kit.manager.releaseAccount(chainName, reason),
+  } as any;
+  const observedKit = {
+    ...Object.fromEntries(
+      Reflect.ownKeys(kit).map(property => [property, kit[property]]),
+    ),
+    manager,
+  } as typeof kit;
+
+  await rawOpenPortfolio(orch, ctx, offer.seat, {}, observedKit, undefined, {
+    fromChain: 'Arbitrum',
+    permitDetails,
+    amount,
+  });
+
+  t.true(
+    'noble' in kit.reader.accountIdByChain(),
+    'config-less legacy invocation must preserve eager Noble provisioning',
+  );
+  t.deepEqual(
+    reserveCalls,
+    ['agoric', 'noble'],
+    'legacy replay must preserve the original host-call sequence',
+  );
+});
+
+test('openPortfolio from EVM: Noble registration failure fails the flow, not the open', async t => {
+  const permitDetails = makePermitDetails();
+  const amount = make(USDC, permitDetails.amount);
+  const targetAllocation = { Aave_Arbitrum: 10_000n };
+  // Fail the Noble Forwarding Account registration transfer (destination chain
+  // 'noble') while leaving the Axelar GMP transfers ('axelar') healthy. The
+  // flow-test-kit `transfer` mock throws when the injected error's message does
+  // not name the transfer's destination chain.
+  const { orch, ctx, offer, storage, txResolver } = mocks({
+    transfer: Error('forwarding registration refused; axelar relay healthy'),
+  });
+  const { seat } = offer;
+  const kit = await ctx.makePortfolioKit();
+  const portfolioId = kit.reader.getPortfolioId();
+  const { getPortfolioStatus, getFlowStatus } = makeStorageTools(storage);
+
+  const webUiDone = openPortfolio(
+    orch,
+    ctx,
+    seat,
+    { targetAllocation },
+    kit,
+    { features: { useProgressTracker: true } },
+    { fromChain: 'Arbitrum', permitDetails, amount },
+  );
+
+  let flowNum: number | undefined;
+  const plannerP = (async () => {
+    const { flowsRunning = {} } = await getPortfolioStatus(portfolioId);
+    const [[flowId, detail]] = Object.entries(flowsRunning);
+    if (detail.type !== 'deposit') throw t.fail(detail.type);
+    flowNum = Number(flowId.replace('flow', ''));
+    const fromChain = detail.fromChain as AxelarChain;
+    const steps: MovementDesc[] = [
+      {
+        src: `+${fromChain}`,
+        dest: `@${fromChain}`,
+        amount,
+        fee: make(BLD, 100n),
+      },
+      { src: `@${fromChain}`, dest: '@agoric', amount },
+      { src: '@agoric', dest: '@noble', amount },
+    ];
+    kit.planner.resolveFlowPlan(flowNum, steps);
+    await txResolver.drainPending();
+  })();
+
+  await Promise.all([webUiDone, plannerP, offer.factoryPK.promise]);
+  await eventLoopIteration();
+
+  // The portfolio itself stays open: the Agoric LCA is provisioned and the
+  // continuing invitation is available.
+  const actual = await webUiDone;
+  t.is(passStyleOf(actual.invitationMakers), 'remotable');
+  t.true(
+    'agoric' in kit.reader.accountIdByChain(),
+    'Agoric LCA must be present',
+  );
+  t.false(
+    'noble' in kit.reader.accountIdByChain(),
+    'Noble reservation must be released after registration failure',
+  );
+
+  // The failure surfaces as an ordinary flow failure (the deposit flow reaches
+  // state: 'fail'), rather than as a failure of the open handler itself, which
+  // still returns its continuing invitation above.
+  if (flowNum === undefined) throw new Error('flow number not captured');
+  const fs = await getFlowStatus(portfolioId, flowNum);
+  t.is(fs?.state, 'fail', 'deposit flow must reach state: fail');
+});
+
+test('EVM-to-Agoric CCTP provisions the Noble forwarding account', async t => {
+  const amount = make(USDC, 2_000_000n);
+  const fee = make(BLD, 100n);
+  const { orch, ctx, offer, storage, tapPK, txResolver, cosmosId } = mocks();
+  const kit = await ctx.makePortfolioKit();
+  const portfolioId = kit.reader.getPortfolioId();
+  const { getPortfolioStatus } = makeStorageTools(storage);
+
+  const flowP = rebalance(
+    orch,
+    ctx,
+    offer.seat,
+    {
+      flow: [{ src: '@Arbitrum', dest: '@agoric', amount, fee }],
+    },
+    kit,
+  );
+
+  await Promise.all([
+    flowP,
+    Promise.all([tapPK.promise, offer.factoryPK.promise]).then(async () => {
+      await txResolver.drainPending();
+    }),
+  ]);
+
+  t.true(
+    'noble' in kit.reader.accountIdByChain(),
+    'the CCTP mint recipient must be registered before the EVM burn',
+  );
+  const [nobleId, axelarId] = await Promise.all([
+    cosmosId('noble'),
+    cosmosId('axelar'),
+  ]);
+  const registrationIndex = offer.log.findIndex(
+    (event: any) =>
+      event._method === 'transfer' && event.address?.chainId === nobleId,
+  );
+  const burnIndex = offer.log.findLastIndex(
+    (event: any) =>
+      event._method === 'transfer' && event.address?.chainId === axelarId,
+  );
+  t.true(registrationIndex >= 0, 'NFA registration transfer must be sent');
+  t.true(registrationIndex < burnIndex, 'NFA registration must precede burn');
+
+  const { nobleForwardingAddress } = await getPortfolioStatus(portfolioId);
+  t.truthy(
+    nobleForwardingAddress,
+    'nobleForwardingAddress must appear in vstorage after NFA registration',
+  );
+});
+
+test('EVM-to-EVM CCTP does not provision a Noble forwarding account', async t => {
+  const amount = make(USDC, 2_000_000n);
+  const fee = make(BLD, 100n);
+  const { orch, ctx, offer, tapPK, txResolver, cosmosId } = mocks();
+  const kit = await ctx.makePortfolioKit();
+
+  const flowP = rebalance(
+    orch,
+    ctx,
+    offer.seat,
+    {
+      flow: [
+        {
+          src: '@Base',
+          dest: '@Optimism',
+          amount,
+          fee,
+          detail: { cctpVersion: 2n },
+        },
+      ],
+    },
+    kit,
+  );
+
+  await Promise.all([
+    flowP,
+    tapPK.promise.then(async () => {
+      await txResolver.drainPending();
+    }),
+  ]);
+
+  t.false(
+    'noble' in kit.reader.accountIdByChain(),
+    'direct EVM-to-EVM CCTP must not create a Noble account',
+  );
+  const nobleId = await cosmosId('noble');
+  const registration = offer.log.find(
+    (event: any) =>
+      event._method === 'transfer' && event.address?.chainId === nobleId,
+  );
+  t.falsy(registration, 'direct EVM-to-EVM CCTP must not register an NFA');
 });

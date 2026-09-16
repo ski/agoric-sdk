@@ -30,7 +30,7 @@ harden(DEFAULT_FLOW_CONFIG);
 /**
  * Yield protocols for Proof of Concept.
  *
- * @enum {(typeof YieldProtocol)[keyof typeof YieldProtocol]}
+ * @typedef {(typeof YieldProtocol)[keyof typeof YieldProtocol]} YieldProtocol
  */
 export const YieldProtocol = keyMirror({
   Aave: null,
@@ -46,18 +46,22 @@ harden(YieldProtocol);
  * Supply: user is supplying assets to a yield protocol on the target chain.
  * Withdraw: user is withdrawing assets from a yield protocol on the target chain.
  * DepositForBurn: user is transferring assets off the target chain via CCTP.
+ * Claim: user is claiming rewards from a yield protocol.
+ * Swap: user is swapping one token for another (e.g., a reward token to USDC).
  *
- * @enum {(typeof EvmWalletOperationType)[keyof typeof EvmWalletOperationType]}
+ * @typedef {(typeof EvmWalletOperationType)[keyof typeof EvmWalletOperationType]} EvmWalletOperationType
  */
 export const EvmWalletOperationType = /** @type {const} */ ({
   Supply: 'supply',
   Withdraw: 'withdraw',
   DepositForBurn: 'depositforburn',
+  Claim: 'claim',
+  Swap: 'swap',
 });
 harden(EvmWalletOperationType);
 
 /**
- * @enum {(typeof AxelarChain)[keyof typeof AxelarChain]}
+ * @typedef {(typeof AxelarChain)[keyof typeof AxelarChain]} AxelarChain
  */
 export const AxelarChain = keyMirror({
   Arbitrum: null,
@@ -70,7 +74,7 @@ harden(AxelarChain);
 
 /**
  * cf. https://chainlist.org/
- * XXX this probably belongs in @agoric/orchestration
+ * XXX this probably belongs in '@agoric/orchestration'
  * @type {Readonly<Record<ClusterName, Readonly<Partial<Record<AxelarChain, bigint>>>>>}
  */
 export const Eip155ChainIds = {
@@ -93,7 +97,7 @@ export const Eip155ChainIds = {
 harden(Eip155ChainIds);
 
 /**
- * @enum {(typeof SupportedChain)[keyof typeof SupportedChain]}
+ * @typedef {(typeof SupportedChain)[keyof typeof SupportedChain]} SupportedChain
  */
 export const SupportedChain = keyMirror({
   // ...AxelarChain works locally but gets lost in .d.ts generation
@@ -116,7 +120,7 @@ const caipChainIdFromEip155 = chainId => `eip155:${chainId}`;
  * cf. https://standards.chainagnostic.org/CAIPs/caip-2
  * Please keep in sync with ../../../services/ymax-planner/src/support.ts `spectrumChainIds`
  *
- * XXX this probably belongs in @agoric/orchestration
+ * XXX this probably belongs in '@agoric/orchestration'
  *
  * @type {Readonly<Record<ClusterName, Readonly<Partial<Record<SupportedChain, CaipChainId>>>>>}
  */
@@ -139,7 +143,7 @@ harden(CaipChainIds);
 
 /**
  * cf. https://developers.circle.com/stablecoins/usdc-contract-addresses
- * XXX this might belong in @agoric/orchestration
+ * XXX this might belong in '@agoric/orchestration'
  * @type {Readonly<Record<ClusterName, Readonly<Partial<Record<SupportedChain, string>>>>>}
  */
 export const UsdcTokenIds = {
@@ -151,7 +155,7 @@ export const UsdcTokenIds = {
     Optimism: '0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85',
     agoric:
       'ibc/FE98AAD68F02F03565E9FA39A5E627946699B2B07115889ED812D8BA639576A9',
-    noble: 'usdc',
+    noble: 'uusdc',
   },
   testnet: {
     Arbitrum: '0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d', // Sepolia
@@ -161,7 +165,7 @@ export const UsdcTokenIds = {
     Optimism: '0x5fd84259d66Cd46123540766Be93DFE6D43130D7', // Sepolia
     agoric:
       'ibc/75F84596DDE9EE93010620701FFED959F3FFA1D0979F6773DE994FFEEA7D32F3',
-    noble: 'usdc',
+    noble: 'uusdc',
   },
   local: {},
 };
@@ -170,7 +174,7 @@ harden(UsdcTokenIds);
 /**
  * Strategies for portfolio rebalancing of bulk deposits.
  *
- * @enum {(typeof RebalanceStrategy)[keyof typeof RebalanceStrategy]}
+ * @typedef {(typeof RebalanceStrategy)[keyof typeof RebalanceStrategy]} RebalanceStrategy
  */
 export const RebalanceStrategy = /** @type {const} */ ({
   /**
@@ -200,6 +204,7 @@ export const FlowFeaturesShape = M.splitRecord(
   {},
   {
     useProgressTracker: M.boolean(),
+    experimentalSwap: M.boolean(),
   },
 );
 
@@ -213,3 +218,9 @@ export const FlowConfigShape = M.splitRecord(
     features: FlowFeaturesShape,
   },
 );
+
+/**
+ * Special string to designate the planner as a grantee.
+ * Includes a special & character to avoid potential collision with any CAIP-10 account address.
+ */
+export const PortfolioPlannerAgent = '&planner';

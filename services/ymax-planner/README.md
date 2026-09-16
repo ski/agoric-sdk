@@ -172,14 +172,19 @@ Environment variables:
 - `FEE_BRAND_NAME`: For identifying how to pay [Axelar Cosmos–EVM] transfer fees by matching against `issuerName` in vstorage data at path "published.agoricNames.vbankAsset" (default "BLD")
 - `REQUEST_TIMEOUT`: Milliseconds to wait for each external request (default "10000" = 10 seconds)
 - `REQUEST_RETRIES`: Retry count for external requests (default "3")
-- `COSMOS_REST_TIMEOUT`: Overrides `REQUEST_TIMEOUT` for Agoric/Noble/etc. Cosmos REST APIs (optional)
-- `COSMOS_REST_RETRIES`: Overrides `REQUEST_RETRIES` for Agoric/Noble/etc. Cosmos REST APIs (optional)
-- `AGORIC_REST_URL`: Overrides the default Agoric REST endpoint (sourced from `chain-registry`) used for account-state queries (optional)
 - `GRAPHQL_ENDPOINTS`: JSON text for a Record\<dirname, url[]> object describing endpoints associated with each api-\* GraphQL API directory under [graphql](./src/graphql) (optional)
 - `SQLITE_DB_PATH`: The path where the SQLiteDB used by the resolver should be created. While a relative path can be provided (relative to the cwd),
 an absolute path is recommended
-- `YDS_URL`: Base URL of the YMax Data Service API, for sending transaction settlement notifications (optional)
+- `ONEINCH_API_URL`: Base URL of the 1inch.com API, for fetching information to swap reward tokens into USDC (default "https://api.1inch.dev")
+- `ONEINCH_API_KEY`: Bearer token for the 1inch.com API (required for swaps)
+- `YDS_URL`: Base URL of the YMax Data Service API, for fetching dynamic instrument status and sending transaction settlement notifications (optional)
 - `YDS_API_KEY`: API key for authenticating with YDS (required with `YDS_URL`)
+- `AUTO_CLAIM_MAX_GAS_COST_SPIKE`: Gas cost thresholds for when claim-and-swap flows may be initiated, expressed as a comma-separated list of "$factor:$windowDuration:$windowMetric" criteria where $factor is a non-negative number, $windowDuration is one of "PT15M"/"PT24H"/"P30D" (ISO 8601 duration strings for 15 minutes, 24 hours, and 30 days, respectively), and $windowMetric is one of "min"/"mean"/"p50"/"p90"/"max" ("p50" representing "median"). No such flows will be initiated when any criteria fails (default "1.5:P30D:p50" suppresses initiation when the current gas rate in USD exceeds 1.5 times its 30-day median)
+- `AUTO_CLAIM_MAX_SLIPPAGE_BPS`: Basis-point threshold for how much slippage to tolerate in reward-token-to-USDC swaps. For any swap whose slippage would exceed this value, reward tokens instead are either not claimed or remain in a chain account (default "200" = 2%)
+- `AUTO_CLAIM_MIN_REWARD_PER_GAS`: Threshold ratio for when a claim-and-swap flow may be initiated for any given portfolio and reward token (default "2" requires the USD value of rewards to be at least double the estimated transaction gas cost in USD)
+- `AUTO_REBALANCE_DRIFT_BPS`: Basis-point threshold for position drift auto-rebalance candidates. If any single instrument's actual allocation differs from its target by more than this value, and the target balances would increase enough non-zero-weight positions, the planner may submit an auto rebalance (default "100" = 1 percentage point)
+- `AUTO_REBALANCE_DRIFT_MIN_MOVE_UUSDC`: Minimum total increase of non-zero-weight positions required for the position drift trigger, in micro-USDC (default "25000000" = 25 USDC)
+- `AUTO_REBALANCE_CASH_MIN_MOVE_UUSDC`: Minimum total increase of non-zero-weight positions required for the excess cash trigger, in micro-USDC (default "25000000" = 25 USDC)
 - `DOTENV`: Path to environment file containing defaults of above (default ".env")
 
 ## External Service Dependencies
@@ -192,8 +197,7 @@ event subscriptions:
   * ERC-4626 vaults `balanceOf` and `convertToAssets` (Morpho, etc.)
 * **Spectrum Blockchain API**: query non-EVM token balances (Agoric USDC/USDN, Noble)
 * **Axelar API**: estimate cross-chain gas fees (GMP)
-* **Agoric CometBFT RPC**: subscribe to chain events via WebSocket
-* **Agoric Cosmos REST**: query for account data
+* **Agoric CometBFT RPC**: subscribe to chain events and query account data
 * **Google Cloud Secret Manager**: retrieve Agoric wallet mnemonic for signing transactions
 * **YMax Data Service**: send notifications when monitored transactions settle
 
@@ -232,17 +236,16 @@ Passing protocol. Called during rebalance planning to account for transfer costs
 - Mainnet: `https://api.axelarscan.io/`
 - Testnet: `https://testnet.api.axelarscan.io/`
 
-### Agoric CometBFT RPC / Cosmos REST
+### Agoric CometBFT RPC
 
-**Env vars**: `CLUSTER`/`AGORIC_NET`, `COSMOS_REST_TIMEOUT`, `COSMOS_REST_RETRIES`
+**Env vars**: `CLUSTER`/`AGORIC_NET`
 
-Connects to an Agoric RPC node. Two transports are used:
-- **WebSocket RPC** (`CosmosRPCClient`): subscribes to CometBFT events
+Connects to an Agoric RPC node:
+- **WebSocket** (`CosmosRPCClient`): subscribes to CometBFT events
   (`/websocket` with query `tm.event = 'NewBlock'`) to drive the rebalance loop.
   Also used to fetch block timestamps and verify chain ID at startup.
-- **HTTP REST** (`CosmosRestClient`): queries for account data
-  (`/cosmos/auth/v1beta1/accounts/{address}`), which includes the sequence
-  number.
+- **`abci_query`** (`@cosmjs/stargate` `StargateClient`): queries for account
+  data (account number and sequence) over the same RPC endpoint.
 
 ### Google Cloud Secret Manager
 
@@ -257,10 +260,15 @@ environment, the GCP lookup is skipped.
 
 **Env vars**: `YDS_URL`, `YDS_API_KEY`
 
-Is sent notifications when monitored transactions settle. After a CCTP transfer,
-GMP transfer, or smart wallet transaction is confirmed, the planner POSTs the transaction ID and on-chain hash to `{YDS_URL}/flow-step-tx-hashes`
-with the `x-resolver-auth-key` header. The service is optional — if `YDS_URL`
-is not set, notifications are silently skipped.
+Provides cached portfolio balances for auto-rebalance candidate detection and
+dynamic instrument status. Also receives transaction settlement notifications:
+after a CCTP transfer, GMP transfer, or smart wallet transaction is confirmed,
+the planner POSTs the transaction ID and on-chain hash to
+`{YDS_URL}/flow-step-tx-hashes` with the `x-resolver-auth-key` header.
+
+This service is optional. If `YDS_URL` is not set, portfolio balances are only
+updated upon activity, instrument status is assumed to match static network
+configuration, and transaction settlement notifications are not sent anywhere.
 
 ## Architecture
 

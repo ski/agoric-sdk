@@ -9,8 +9,10 @@ import { Fail, q } from '@endo/errors';
 
 import type {
   FlowDetail,
+  PoolKey as InstrumentId,
   StatusFor,
 } from '@aglocal/portfolio-contract/src/type-guards.ts';
+import type { MovementDesc } from '@aglocal/portfolio-contract/src/type-guards-steps.ts';
 import {
   makeSigningSmartWalletKitFromClient,
   makeSmartWalletKitFromVstorageKit,
@@ -19,7 +21,12 @@ import {
   boardSlottingMarshaller,
 } from '@agoric/client-utils';
 import type { SigningSmartWalletKit, VStorage } from '@agoric/client-utils';
-import { partialMap, typedEntries } from '@agoric/internal';
+import {
+  defineName,
+  fromTypedEntries,
+  partialMap,
+  typedEntries,
+} from '@agoric/internal';
 import type { RecordFromTuple } from '@agoric/internal';
 import { compareByCodePoints } from '@agoric/internal/src/kv-store.js';
 import type { StreamCell } from '@agoric/internal/src/lib-chainStorage.js';
@@ -34,6 +41,7 @@ import { arrayIsLike } from '@agoric/internal/tools/ava-assertions.js';
 import {
   CaipChainIds,
   type FlowStatus,
+  type FundsFlowPlan,
   type SupportedChain,
 } from '@agoric/portfolio-api';
 import type { InvokeStoreEntryAction } from '@agoric/smart-wallet/src/smartWallet.js';
@@ -42,22 +50,25 @@ import type { Marshal } from '@endo/marshal';
 import { Far } from '@endo/pass-style';
 import type { Passable } from '@endo/pass-style';
 import {
+  makePortfoliosMemory,
   makeVstorageEvent,
   pickBalance,
   processPortfolioEvents,
 } from '../src/engine.ts';
 import type {
   Powers,
-  PortfoliosMemory,
   ProcessPortfolioPowers,
   VstorageEventDetail,
 } from '../src/engine.ts';
-import { setLogTarget } from '../src/logger.ts';
+import { normalizeIsoTimestamp } from '../src/utils.ts';
 import {
   createMockEnginePowers,
   makeNotImplemented,
   mockEvmCtx,
+  mockGasEstimator,
 } from './mocks.ts';
+
+const EPOCH_TIMESTAMP = normalizeIsoTimestamp(new Date(0).toISOString());
 
 // #region client-utils mocks
 // XXX these helpers belong somewhere else; maybe *in* packages/client-utils?
@@ -417,14 +428,27 @@ const fakePortfolioKit = async ({
   const portfolioId = 123;
   const portfolioPath = `${portfoliosPathPrefix}.portfolio${portfolioId}`;
 
+  const consoleWrites: Array<{ level: string; args: unknown[] }> = [];
+  const consoleMethodNames = ['debug', 'info', 'log', 'warn', 'error'];
+  const mockConsole = fromTypedEntries(
+    consoleMethodNames.map(level => {
+      const method = defineName(level, (...args: unknown[]) => {
+        consoleWrites.push({ level, args });
+      });
+      return [level, method] as [keyof Console, (...args: unknown[]) => void];
+    }),
+  );
+
   const powers: Powers & ProcessPortfolioPowers = {
     ...createMockEnginePowers(),
+    console: mockConsole,
     signingSmartWalletKit,
     walletStore,
+    gasEstimator: mockGasEstimator,
     isDryRun: true,
     depositBrand,
     feeBrand,
-    portfolioKeyForDepositAddr: new Map(),
+    instrumentTvls: {},
     vstoragePathPrefixes: { portfoliosPathPrefix },
     chainNameToChainIdMap: CaipChainIds.testnet,
     evmProviders: mockEvmCtx.evmProviders,
@@ -475,6 +499,7 @@ const fakePortfolioKit = async ({
     initialPortfolioStatus,
     powers,
     testPowers: {
+      consoleWrites,
       getBlockHeight,
       getBridgeSends,
       updateBlockHeight,
@@ -510,100 +535,99 @@ test('ignore additional balances', t => {
 });
 
 // #region processPortfolioEvents
-// Internal use of AsyncLocalStorage seems to require serial test execution.
-test.serial(
-  'processPortfolioEvents only resolves flows for new portfolio states',
-  async t => {
-    const kit = await fakePortfolioKit({
-      accounts: { noble: AmountMath.make(depositBrand, 0n) },
-      otherBalances: { usdn: AmountMath.make(depositBrand, 0n) },
-    });
-    const { portfolioId, portfolioPath, initialPortfolioStatus, powers } = kit;
-    const { getBridgeSends, updateBlockHeight, updateVstorage } =
-      kit.testPowers;
+test('processPortfolioEvents only resolves flows for new portfolio states', async t => {
+  const kit = await fakePortfolioKit({
+    accounts: { noble: AmountMath.make(depositBrand, 0n) },
+    otherBalances: { usdn: AmountMath.make(depositBrand, 0n) },
+  });
+  const { portfolioId, portfolioPath, initialPortfolioStatus, powers } = kit;
+  const { getBridgeSends, updateBlockHeight, updateVstorage } = kit.testPowers;
 
-    const flowId = 5;
-    const portfolioStatus = {
-      ...initialPortfolioStatus,
-      rebalanceCount: 0,
-      positionKeys: ['USDN'],
-      targetAllocation: {
-        USDN: 1n,
+  const flowId = 5;
+  const portfolioStatus = {
+    ...initialPortfolioStatus,
+    rebalanceCount: 0,
+    positionKeys: ['USDN'],
+    targetAllocation: {
+      USDN: 1n,
+    },
+    flowCount: 1,
+    flowsRunning: {
+      [`flow${flowId}`]: {
+        type: 'deposit',
+        amount: AmountMath.make(depositBrand, 1_000_000n),
       },
-      flowCount: 1,
-      flowsRunning: {
-        [`flow${flowId}`]: {
-          type: 'deposit',
-          amount: AmountMath.make(depositBrand, 1_000_000n),
-        },
-      },
-    };
-    const writePortfolioStatus = () => {
-      updateVstorage(portfolioPath, 'set', {
-        object: { ...portfolioStatus },
-        wrap: true,
-      });
-    };
+    },
+  };
+  const writePortfolioStatus = () => {
+    updateVstorage(portfolioPath, 'set', {
+      object: { ...portfolioStatus },
+      wrap: true,
+    });
+  };
+  writePortfolioStatus();
+
+  const memory = makePortfoliosMemory();
+  const processNextBlock = async () => {
+    const blockHeight = updateBlockHeight();
+    portfolioStatus.rebalanceCount += 1;
     writePortfolioStatus();
-
-    const memory: any = { deferrals: [] as any[] };
-    const processNextBlock = async () => {
-      const blockHeight = updateBlockHeight();
-      portfolioStatus.rebalanceCount += 1;
-      writePortfolioStatus();
-      const vstorageEventDetail = makeVstorageEventDetail(
-        blockHeight,
-        portfolioPath,
-        harden({ ...portfolioStatus }),
-      );
-      await processPortfolioEvents(
-        [vstorageEventDetail],
-        blockHeight,
-        memory,
-        powers,
-      );
-    };
-    await processNextBlock();
-    await processNextBlock();
-
-    const bridgeActions = getBridgeSends().map(invocation => invocation.action);
-    arrayIsLike(
-      t,
-      bridgeActions,
-      [bridgeActions[0]],
-      'planner invoked exactly once',
+    const vstorageEventDetail = makeVstorageEventDetail(
+      blockHeight,
+      portfolioPath,
+      harden({ ...portfolioStatus }),
     );
-    t.like(bridgeActions[0], {
-      method: 'invokeEntry',
-      message: {
-        targetName: 'planner',
-        method: 'resolvePlan',
-      },
-    });
-    const { message } = bridgeActions[0] as InvokeStoreEntryAction;
-    arrayIsLike(
-      t,
-      message.args,
-      [
-        portfolioId,
-        flowId,
-        message.args[2],
-        portfolioStatus.policyVersion,
-        message.args[4],
-      ],
-      'resolvePlan args',
+    await processPortfolioEvents(
+      [vstorageEventDetail],
+      blockHeight,
+      memory,
+      powers,
     );
-    t.true(Array.isArray(message.args[2]));
-    t.true(
-      (message.args[2] as unknown[]).length > 0,
-      'planner receives non-empty steps',
-    );
-    t.is(memory.snapshots?.get(`portfolio${portfolioId}`)?.repeats, 1);
-    t.is(powers.portfolioKeyForDepositAddr.size, 0);
-  },
-);
+  };
+  await processNextBlock();
+  await processNextBlock();
 
-test.serial('processPortfolioEvents runs flows in sequence', async t => {
+  const bridgeActions = getBridgeSends().map(invocation => invocation.action);
+  arrayIsLike(
+    t,
+    bridgeActions,
+    [bridgeActions[0]],
+    'planner invoked exactly once',
+  );
+  t.like(bridgeActions[0], {
+    method: 'invokeEntry',
+    message: {
+      targetName: 'planner',
+      method: 'resolvePlan',
+    },
+  });
+  const { message } = bridgeActions[0] as InvokeStoreEntryAction;
+  arrayIsLike(
+    t,
+    message.args,
+    [
+      portfolioId,
+      flowId,
+      message.args[2],
+      portfolioStatus.policyVersion,
+      message.args[4],
+    ],
+    'resolvePlan args',
+  );
+  t.true(Array.isArray(message.args[2]));
+  t.true(
+    (message.args[2] as unknown[]).length > 0,
+    'planner receives non-empty steps',
+  );
+  t.is(memory.snapshots.get(`portfolio${portfolioId}`)?.repeats, 1);
+  arrayIsLike(
+    t,
+    [...memory.portfolioRecordForKey.keys()],
+    [`portfolio${portfolioId}`],
+  );
+});
+
+test('processPortfolioEvents runs flows in sequence', async t => {
   const kit = await fakePortfolioKit({
     accounts: { noble: makeDeposit(0n) },
     otherBalances: { usdn: makeDeposit(0n) },
@@ -654,7 +678,7 @@ test.serial('processPortfolioEvents runs flows in sequence', async t => {
       portfolioPath,
       harden({ ...portfolioStatus }),
     );
-    const memory: PortfoliosMemory = { deferrals: [] };
+    const memory = makePortfoliosMemory();
     await processPortfolioEvents(
       [vstorageEventDetail],
       blockHeight,
@@ -681,7 +705,7 @@ test.serial('processPortfolioEvents runs flows in sequence', async t => {
       portfolioPath,
       harden({ ...portfolioStatus }),
     );
-    const memory: PortfoliosMemory = { deferrals: [] };
+    const memory = makePortfoliosMemory();
     await processPortfolioEvents(
       [vstorageEventDetail],
       blockHeight,
@@ -707,7 +731,283 @@ test.serial('processPortfolioEvents runs flows in sequence', async t => {
   }
 });
 
-test.serial('startFlow logs include traceId prefix', async t => {
+test('processPortfolioEvents does not defer when a flow key exists only via flow.agent', async t => {
+  const kit = await fakePortfolioKit({
+    accounts: { noble: makeDeposit(0n) },
+    otherBalances: { usdn: makeDeposit(0n) },
+  });
+  const { portfolioId, portfolioPath, initialPortfolioStatus, powers } = kit;
+  const { consoleWrites, getBridgeSends, updateBlockHeight, updateVstorage } =
+    kit.testPowers;
+
+  const flowId = 2;
+  const flowKey = `flow${flowId}`;
+  const portfolioStatus = {
+    ...initialPortfolioStatus,
+    rebalanceCount: 0,
+    positionKeys: ['USDN'],
+    targetAllocation: { USDN: 1n },
+    flowCount: 2,
+    flowsRunning: {
+      [flowKey]: {
+        type: 'rebalance',
+      },
+    },
+  };
+  updateVstorage(portfolioPath, 'set', {
+    object: { ...portfolioStatus },
+    wrap: true,
+  });
+  updateVstorage(`${portfolioPath}.flows.${flowKey}`, 'set', { string: '' });
+  updateVstorage(`${portfolioPath}.flows.${flowKey}.agent`, 'set', {
+    object: { id: 'agent1' },
+    wrap: true,
+  });
+
+  const blockHeight = updateBlockHeight();
+  const vstorageEventDetail = makeVstorageEventDetail(
+    blockHeight,
+    portfolioPath,
+    harden({ ...portfolioStatus }),
+  );
+  const memory = makePortfoliosMemory();
+  await processPortfolioEvents(
+    [vstorageEventDetail],
+    blockHeight,
+    memory,
+    powers,
+  );
+
+  t.deepEqual(memory.deferrals, []);
+  t.false(consoleWrites.some(({ level }) => level === 'error'));
+  const bridgeActions = getBridgeSends().map(invocation => invocation.action);
+  arrayIsLike(t, bridgeActions, [bridgeActions[0]]);
+  const action = bridgeActions[0] as InvokeStoreEntryAction;
+  t.like(action, {
+    method: 'invokeEntry',
+    message: { targetName: 'planner' },
+  });
+  arrayIsLike(t, action.message.args, [
+    portfolioId,
+    flowId,
+    action.message.args[2],
+    portfolioStatus.policyVersion,
+    portfolioStatus.rebalanceCount,
+  ]);
+});
+
+test('processPortfolioEvents starts auto rebalance when criteria fire', async t => {
+  const nobleBalance = makeDeposit(25_000_000n);
+  const usdnBalance = makeDeposit(0n);
+  const kit = await fakePortfolioKit({
+    accounts: { noble: nobleBalance },
+    otherBalances: { usdn: usdnBalance },
+  });
+  const { portfolioId, portfolioPath, initialPortfolioStatus, powers } = kit;
+  const { getBridgeSends, updateBlockHeight, updateVstorage } = kit.testPowers;
+
+  const portfolioStatus: StatusFor['portfolio'] = harden({
+    ...initialPortfolioStatus,
+    positionKeys: ['USDN'],
+    targetAllocation: { USDN: 1n },
+    enabledAutoFeatures: { rebalance: true },
+  });
+  updateVstorage(portfolioPath, 'set', {
+    object: portfolioStatus,
+    wrap: true,
+  });
+
+  const blockHeight = updateBlockHeight();
+  const memory = makePortfoliosMemory();
+  memory.balanceCache.set(`portfolio${portfolioId}`, {
+    isoTimestamp: EPOCH_TIMESTAMP,
+    uusdcBalances: {
+      '@noble': nobleBalance,
+      USDN: usdnBalance,
+    },
+    tokenBalances: [],
+  });
+  await processPortfolioEvents(
+    [makeVstorageEventDetail(blockHeight, portfolioPath, portfolioStatus)],
+    blockHeight,
+    memory,
+    powers,
+  );
+
+  t.deepEqual(memory.deferrals, []);
+  const bridgeActions = getBridgeSends().map(invocation => invocation.action);
+  arrayIsLike(t, bridgeActions, [{ method: 'invokeEntry' }]);
+  const action = bridgeActions[0] as InvokeStoreEntryAction;
+  t.like(action, {
+    method: 'invokeEntry',
+    message: { targetName: 'planner', method: 'rebalance' },
+  });
+  const planOrSteps = action.message.args[2] as Array<{
+    dest: string;
+    amount: NatAmount;
+  }>;
+  t.true(Array.isArray(planOrSteps));
+  arrayIsLike(t, action.message.args, [
+    portfolioId,
+    {
+      syncState: {
+        policyVersion: portfolioStatus.policyVersion,
+        rebalanceCount: portfolioStatus.rebalanceCount,
+      },
+      agentMemo: 'mock-nonce',
+    },
+    planOrSteps,
+  ]);
+  t.true(
+    planOrSteps.some(
+      step => step.dest === 'USDN' && step.amount.value >= 25_000_000n,
+    ),
+    'auto rebalance deposits at least the minimum into instruments',
+  );
+  t.deepEqual(
+    memory.portfolioRecordForKey?.get(`portfolio${portfolioId}`)?.status,
+    portfolioStatus,
+    'portfolio status memory is updated',
+  );
+});
+
+test('processPortfolioEvents scans remembered portfolios when there are no events', async t => {
+  const nobleBalance = makeDeposit(25_000_000n);
+  const usdnBalance = makeDeposit(0n);
+  const kit = await fakePortfolioKit({
+    accounts: { noble: nobleBalance },
+    otherBalances: { usdn: usdnBalance },
+  });
+  const { blockHeight, portfolioId, initialPortfolioStatus, powers } = kit;
+  const { getBridgeSends } = kit.testPowers;
+  const portfolioKey = `portfolio${portfolioId}` as const;
+  const portfolioStatus: StatusFor['portfolio'] = harden({
+    ...initialPortfolioStatus,
+    positionKeys: ['USDN'],
+    targetAllocation: { USDN: 1n },
+    enabledAutoFeatures: { rebalance: true },
+  });
+  const memory = makePortfoliosMemory();
+  memory.portfolioRecordForKey.set(portfolioKey, {
+    atBlockHeight: 0n,
+    status: portfolioStatus,
+  });
+  memory.snapshots.set(portfolioKey, { fingerprint: '', repeats: 0 });
+  memory.balanceCache.set(portfolioKey, {
+    isoTimestamp: EPOCH_TIMESTAMP,
+    uusdcBalances: {
+      '@noble': nobleBalance,
+      USDN: usdnBalance,
+    },
+    tokenBalances: [],
+  });
+
+  await processPortfolioEvents([], blockHeight, memory, powers);
+
+  const bridgeActions = getBridgeSends().map(invocation => invocation.action);
+  arrayIsLike(t, bridgeActions, [
+    { method: 'invokeEntry', message: { method: 'rebalance' } },
+  ]);
+});
+
+test('processPortfolioEvents rebalances against latest balances', async t => {
+  const kit = await fakePortfolioKit({
+    accounts: { noble: makeDeposit(0n) },
+    otherBalances: { usdn: makeDeposit(0n) },
+  });
+  const { blockHeight, portfolioId, initialPortfolioStatus, powers } = kit;
+  const { getBridgeSends } = kit.testPowers;
+  const portfolioKey = `portfolio${portfolioId}` as const;
+  const portfolioStatus: StatusFor['portfolio'] = harden({
+    ...initialPortfolioStatus,
+    positionKeys: ['USDN'],
+    targetAllocation: { USDN: 1n },
+    enabledAutoFeatures: { rebalance: true },
+  });
+  const memory = makePortfoliosMemory();
+  memory.portfolioRecordForKey.set(portfolioKey, {
+    atBlockHeight: 0n,
+    status: portfolioStatus,
+  });
+  memory.balanceCache.set(portfolioKey, {
+    isoTimestamp: EPOCH_TIMESTAMP,
+    uusdcBalances: {
+      '@noble': makeDeposit(25_000_000n),
+    },
+    tokenBalances: [],
+  });
+
+  await processPortfolioEvents([], blockHeight, memory, powers);
+
+  t.deepEqual(
+    getBridgeSends().map(invocation => invocation.action),
+    [],
+  );
+});
+
+test('processPortfolioEvents continues auto scan after portfolio error', async t => {
+  const kit = await fakePortfolioKit({
+    accounts: { noble: makeDeposit(25_000_000n) },
+    otherBalances: { usdn: makeDeposit(0n) },
+  });
+  const { blockHeight, portfolioId, initialPortfolioStatus, powers } = kit;
+  const { consoleWrites, getBridgeSends } = kit.testPowers;
+  const badPortfolioKey = `portfolio${portfolioId}` as const;
+  const goodPortfolioId = portfolioId + 1;
+  const goodPortfolioKey = `portfolio${goodPortfolioId}` as const;
+  const commonStatus = {
+    ...initialPortfolioStatus,
+    positionKeys: ['USDN'] as InstrumentId[],
+    enabledAutoFeatures: { rebalance: true },
+  };
+  const badPortfolioStatus: StatusFor['portfolio'] = harden({
+    ...commonStatus,
+    targetAllocation: { USDN: 0n },
+  });
+  const goodPortfolioStatus: StatusFor['portfolio'] = harden({
+    ...commonStatus,
+    targetAllocation: { USDN: 1n },
+  });
+  const memory = makePortfoliosMemory();
+  memory.portfolioRecordForKey.set(badPortfolioKey, {
+    atBlockHeight: 0n,
+    status: badPortfolioStatus,
+  });
+  memory.portfolioRecordForKey.set(goodPortfolioKey, {
+    atBlockHeight: 0n,
+    status: goodPortfolioStatus,
+  });
+  for (const portfolioKey of [badPortfolioKey, goodPortfolioKey]) {
+    memory.snapshots.set(portfolioKey, { fingerprint: '', repeats: 0 });
+    memory.balanceCache.set(portfolioKey, {
+      isoTimestamp: EPOCH_TIMESTAMP,
+      uusdcBalances: {
+        '@noble': makeDeposit(25_000_000n),
+      },
+      tokenBalances: [],
+    });
+  }
+
+  await processPortfolioEvents([], blockHeight, memory, powers);
+
+  t.true(
+    consoleWrites.some(
+      ({ level, args }) =>
+        level === 'warn' &&
+        typeof args[0] === 'string' &&
+        args[0].startsWith(`[${badPortfolioKey}.autoRebalance] ⚠️ `),
+    ),
+    'bad portfolio scan error is logged',
+  );
+  const bridgeActions = getBridgeSends().map(invocation => invocation.action);
+  arrayIsLike(t, bridgeActions, [
+    { method: 'invokeEntry', message: { method: 'rebalance' } },
+  ]);
+  const action = bridgeActions[0] as InvokeStoreEntryAction;
+  t.is(action.message.args[0], goodPortfolioId);
+});
+
+test('startFlow logs include traceId prefix', async t => {
   const kit = await fakePortfolioKit({
     accounts: { noble: AmountMath.make(depositBrand, 1_000_000n) },
   });
@@ -719,76 +1019,70 @@ test.serial('startFlow logs include traceId prefix', async t => {
     initialPortfolioStatus,
     powers,
   } = kit;
-  const { updateVstorage } = kit.testPowers;
+  const { consoleWrites, updateVstorage } = kit.testPowers;
 
-  const fakeWithdrawFlow = (flowId: number, amountValue: bigint) => ({
+  const fakeFlow = (
+    flowId: number,
+    type: 'deposit' | 'withdraw',
+    amountValue: bigint,
+  ) => ({
     flowCount: 1,
     flowsRunning: {
       [`flow${flowId}`]: {
-        type: 'withdraw',
+        type,
         amount: AmountMath.make(depositBrand, amountValue),
       },
     },
   });
 
   const portfolioKey = `portfolio${portfolioId}`;
+  // Depositing dust should fail.
   const portfolioStatus = harden({
     ...initialPortfolioStatus,
-    ...fakeWithdrawFlow(4, 2_000_000n),
+    ...fakeFlow(4, 'deposit', 2n),
   });
   updateVstorage(portfolioPath, 'set', { object: portfolioStatus, wrap: true });
 
   const portfolioId2 = portfolioId + 1;
   const portfolioKey2 = `portfolio${portfolioId2}`;
   const portfolioPath2 = `${portfoliosPathPrefix}.${portfolioKey2}`;
+  // Withdrawing everything should succeed.
   const portfolioStatus2 = {
     ...initialPortfolioStatus,
-    ...fakeWithdrawFlow(2, 1_000_000n),
+    ...fakeFlow(2, 'withdraw', 1_000_000n),
   };
   updateVstorage(portfolioPath2, 'set', {
     object: portfolioStatus2,
     wrap: true,
   });
 
-  const captured: Array<{ level: 'debug' | 'info'; args: any[] }> = [];
-  const originalLogTarget = console;
-  try {
-    setLogTarget({
-      ...console,
-      debug: (...args: any[]) => captured.push({ level: 'debug', args }),
-      info: (...args: any[]) => captured.push({ level: 'info', args }),
-    });
+  await processPortfolioEvents(
+    [
+      makeVstorageEventDetail(blockHeight, portfolioPath, portfolioStatus),
+      makeVstorageEventDetail(blockHeight, portfolioPath2, portfolioStatus2),
+    ],
+    blockHeight,
+    makePortfoliosMemory(),
+    powers,
+  );
 
-    await processPortfolioEvents(
-      [
-        makeVstorageEventDetail(blockHeight, portfolioPath, portfolioStatus),
-        makeVstorageEventDetail(blockHeight, portfolioPath2, portfolioStatus2),
-      ],
-      blockHeight,
-      { deferrals: [] },
-      powers,
-    );
-  } finally {
-    setLogTarget(originalLogTarget);
-  }
-
-  const tracedLogs = captured.filter(
+  const tracedLogs = consoleWrites.filter(
     ({ level, args }) =>
-      ['debug', 'info'].includes(level) &&
-      /\[portfolio[0-9]+[.]flow[0-9]+\] /.test(args[0]),
+      ['debug', 'log'].includes(level) &&
+      /\[portfolio[0-9]+[.]flow[0-9]+\]/.test(args[0] as string),
   );
   arrayIsLike(t, tracedLogs, [
-    { args: { 0: `[${portfolioKey}.flow4] `, 1: 'rejectPlan', length: 6 } },
-    { args: { 0: `[${portfolioKey2}.flow2] `, 1: 'resolvePlan', length: 6 } },
+    { args: { 0: `[${portfolioKey}.flow4]`, 1: 'resolvePlan', length: 6 } },
+    { args: { 0: `[${portfolioKey2}.flow2]`, 1: 'resolvePlan', length: 6 } },
   ]);
 });
 
 /**
  * Characterize a single-portfolio processPortfolioEvents scenario that is
- * expected to reject the pending flow. Fields are used in this documented
+ * expected to settle the pending flow. Fields are used in this documented
  * order.
  */
-type RejectionConfig = {
+type SettlementConfig = {
   /** PortfolioStatus accountIdByChain keys and their corresponding balances. */
   portfolioAccounts?: Partial<Record<SupportedChain, NatAmount>>;
   mutatePortfolioKit?: (
@@ -797,18 +1091,24 @@ type RejectionConfig = {
   /** The first pending FlowDetail. */
   flow: FlowDetail;
   portfolioStatusOverrides?: Partial<StatusFor['portfolio']>;
-  /** The rejectPlan reason string, or a regular expression for matching it. */
-  expectedReason: string | RegExp;
-};
+} & (
+  | {
+      /** The rejectPlan reason string, or a regular expression for matching it. */
+      expectedReason: string | RegExp;
+    }
+  | {
+      /** The resolvePlan plan argument. */
+      expectedPlan: FundsFlowPlan | MovementDesc[];
+    }
+);
 
-const testRejection = test.macro(
-  async (t: ExecutionContext, config: RejectionConfig) => {
+const testSettlement = test.macro(
+  async (t: ExecutionContext, config: SettlementConfig) => {
     const {
       portfolioAccounts,
       mutatePortfolioKit,
       flow,
       portfolioStatusOverrides,
-      expectedReason,
     } = config;
     const kit = await fakePortfolioKit({ accounts: portfolioAccounts });
     mutatePortfolioKit?.(kit);
@@ -836,25 +1136,33 @@ const testRejection = test.macro(
       wrap: true,
     });
 
+    const expectedResult =
+      'expectedReason' in config ? config.expectedReason : config.expectedPlan;
     const expectedInvocation: InvokeStoreEntryAction['message'] = {
       targetName: 'planner',
-      method: 'rejectPlan',
+      method: 'expectedReason' in config ? 'rejectPlan' : 'resolvePlan',
       args: [
         portfolioId,
         flowId,
         // @ts-expect-error A regular expression will be replaced before use.
-        expectedReason,
+        expectedResult,
         portfolioStatus.policyVersion,
         portfolioStatus.rebalanceCount,
       ],
     };
+    if (flow.agent && 'expectedPlan' in config) {
+      expectedInvocation.args.push({
+        balances: {},
+        instrumentTvls: powers.instrumentTvls,
+      });
+    }
 
     const vstorageEventDetail = makeVstorageEventDetail(
       blockHeight,
       portfolioPath,
       portfolioStatus,
     );
-    const memory: PortfoliosMemory = { deferrals: [] };
+    const memory = makePortfoliosMemory();
     await processPortfolioEvents(
       [vstorageEventDetail],
       blockHeight,
@@ -868,10 +1176,17 @@ const testRejection = test.macro(
       [{ method: 'invokeEntry' }],
       'contract planner facet was invoked',
     );
-    if (typeof expectedReason !== 'string') {
+    if (
+      'expectedReason' in config &&
+      typeof config.expectedReason !== 'string'
+    ) {
       const actualReason = (bridgeActions as InvokeStoreEntryAction[])[0]
         ?.message?.args?.[2];
-      t.regex(actualReason as string, expectedReason, 'flow rejection reason');
+      t.regex(
+        actualReason as string,
+        config.expectedReason,
+        'flow rejection reason',
+      );
       expectedInvocation.args[2] = actualReason;
     }
     arrayIsLike(t, bridgeActions, [
@@ -880,15 +1195,37 @@ const testRejection = test.macro(
   },
 );
 
-test.serial('no-step flows are rejected', testRejection, {
-  flow: {
-    type: 'deposit',
-    amount: AmountMath.make(depositBrand, 1_000_000n),
-  },
-  expectedReason: 'Nothing to do for this operation.',
+test('no-step flows resolve with an empty plan', testSettlement, {
+  flow: { type: 'rebalance' },
+  expectedPlan: [],
 });
 
-test.serial('invalid targetAllocation is rejected', testRejection, {
+test('delegated plans include current observations', testSettlement, {
+  mutatePortfolioKit: kit => {
+    kit.powers.instrumentTvls = {
+      USDN: { tvlUsd: 10_000_000n },
+    };
+  },
+  flow: { type: 'rebalance', agent: 'agent1', createdAtPolicyVersion: 1 },
+  expectedPlan: [],
+});
+
+test('delegated plans use the flow proposed target', testSettlement, {
+  portfolioStatusOverrides: { targetAllocation: { USDN: 0n } },
+  flow: {
+    type: 'rebalance',
+    agent: 'agent1',
+    createdAtPolicyVersion: 1,
+    initiatingOperation: {
+      type: 'setTargetAllocation',
+      targetAllocation: { USDN: 1n },
+      status: 'pending',
+    },
+  },
+  expectedPlan: [],
+});
+
+test('invalid targetAllocation is rejected', testSettlement, {
   portfolioStatusOverrides: { targetAllocation: { USDN: 0n } },
   flow: {
     type: 'deposit',
@@ -898,7 +1235,7 @@ test.serial('invalid targetAllocation is rejected', testRejection, {
 });
 
 // Try to withdraw $1 when all links have minimum throughput $10.
-test.serial('unsolvable flow is rejected', testRejection, {
+test('unsolvable flow is rejected', testSettlement, {
   portfolioAccounts: {
     Ethereum: AmountMath.make(depositBrand, 2_000_000n),
   },
@@ -918,14 +1255,72 @@ test.serial('unsolvable flow is rejected', testRejection, {
 });
 
 // Try to withdraw $2 from a total of $1.
-test.serial('excessive withdrawal is rejected', testRejection, {
-  portfolioAccounts: {
-    Ethereum: AmountMath.make(depositBrand, 1_000_000n),
-  },
-  flow: {
-    type: 'withdraw',
-    amount: AmountMath.make(depositBrand, 2_000_000n),
-  },
-  expectedReason: 'Insufficient funds for withdrawal.',
+test('excessive withdrawal is clamped', async t => {
+  const kit = await fakePortfolioKit({
+    accounts: { Ethereum: AmountMath.make(depositBrand, 1_000_000n) },
+  });
+
+  const {
+    blockHeight,
+    portfolioId,
+    portfolioPath,
+    initialPortfolioStatus,
+    powers,
+  } = kit;
+  const { getBridgeSends, updateVstorage } = kit.testPowers;
+
+  const flowId = 1;
+  const portfolioStatus = harden({
+    ...initialPortfolioStatus,
+    flowCount: 1,
+    flowsRunning: {
+      [`flow${flowId}`]: {
+        type: 'withdraw',
+        amount: AmountMath.make(depositBrand, 2_000_000n),
+      },
+    },
+  });
+  updateVstorage(portfolioPath, 'set', {
+    object: portfolioStatus,
+    wrap: true,
+  });
+
+  const expectedInvocation: InvokeStoreEntryAction['message'] = {
+    targetName: 'planner',
+    method: 'resolvePlan',
+    args: [
+      portfolioId,
+      flowId,
+      [
+        { src: '@Ethereum', dest: '@agoric', amount: { value: 1000000n } },
+        { src: '@agoric', dest: '<Cash>', amount: { value: 1000000n } },
+      ],
+      portfolioStatus.policyVersion,
+      portfolioStatus.rebalanceCount,
+    ],
+  };
+
+  const vstorageEventDetail = makeVstorageEventDetail(
+    blockHeight,
+    portfolioPath,
+    portfolioStatus,
+  );
+  const memory = makePortfoliosMemory();
+  await processPortfolioEvents(
+    [vstorageEventDetail],
+    blockHeight,
+    memory,
+    powers,
+  );
+  const bridgeActions = getBridgeSends().map(invocation => invocation.action);
+  arrayIsLike(
+    t,
+    bridgeActions,
+    [{ method: 'invokeEntry' }],
+    'contract planner facet was invoked',
+  );
+  arrayIsLike(t, bridgeActions, [
+    { method: 'invokeEntry', message: expectedInvocation },
+  ]);
 });
 // #endregion processPortfolioEvents

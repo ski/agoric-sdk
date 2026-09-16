@@ -1,5 +1,3 @@
-/* eslint-env node */
-
 // XXX the JSON configs specify that launching the chain requires @agoric/builders,
 // so let the JS tooling know about it by importing it here.
 import '@agoric/builders';
@@ -24,6 +22,7 @@ import {
   loadSwingsetConfigFile,
   normalizeConfig,
   upgradeSwingset,
+  applyVatOptionUpdates,
 } from '@agoric/swingset-vat';
 import { openSwingStore } from '@agoric/swing-store';
 import { attenuate, BridgeId as BRIDGE_ID } from '@agoric/internal';
@@ -126,7 +125,7 @@ const parseUpgradePlanInfo = (upgradePlan, prefix = '') => {
  *   - Inbound: queued work that follows timer advancement (e.g., normal messages)
  *   - Cleanup: for dealing with data from terminated vats
  *
- * @enum {(typeof CrankerPhase)[keyof typeof CrankerPhase]} CrankerPhase
+ * @typedef {(typeof CrankerPhase)[keyof typeof CrankerPhase]} CrankerPhase
  */
 const CrankerPhase = /** @type {const} */ ({
   Leftover: 'leftover',
@@ -140,7 +139,7 @@ const CrankerPhase = /** @type {const} */ ({
 /**
  * Some phases correspond with inbound message queues.
  *
- * @enum {(typeof InboundQueueName)[keyof typeof InboundQueueName]} InboundQueueName
+ * @typedef {(typeof InboundQueueName)[keyof typeof InboundQueueName]} InboundQueueName
  */
 const InboundQueueName = /** @type {const} */ ({
   Forced: CrankerPhase.Forced,
@@ -327,7 +326,6 @@ export async function buildSwingset(
  */
 
 /**
- * @template [T=unknown]
  * @typedef {object} LaunchOptions
  * @property {QueueStorage} actionQueueStorage
  * @property {QueueStorage} highPriorityQueueStorage
@@ -1091,7 +1089,8 @@ export async function launchAndShareInternals({
                 const bundle = await bundleSource(source, {
                   // Disable bundle size limits for chain initialization/upgrade
                   // bundles which may be large, but do not travel through RPC
-                  // and we still want to be legible.
+                  // and we still want to be legible (no esbuild minification
+                  // fallback). Matches initializeSwingset.js.
                   byteLimit: Infinity,
                 });
                 const { endoZipBase64Sha512: hash } = bundle;
@@ -1168,8 +1167,37 @@ export async function launchAndShareInternals({
 
         const softwareUpgradeCoreProposals = upgradeDetails?.coreProposals;
 
-        const { coreProposals: upgradeInfoCoreProposals } =
-          parseUpgradePlanInfo(upgradeDetails?.plan, ActionType.AG_COSMOS_INIT);
+        const {
+          coreProposals: upgradeInfoCoreProposals,
+          vatOptionUpdates: upgradeInfoVatOptionUpdates,
+        } = parseUpgradePlanInfo(
+          upgradeDetails?.plan,
+          ActionType.AG_COSMOS_INIT,
+        );
+
+        // Apply any host-injected in-place vat option updates for this
+        // software upgrade. This mirrors coreProposals handling: two
+        // channels, merged and applied at the upgrade block —
+        //   * upgradeDetails.vatOptionUpdates: hard-coded per chain in the
+        //     cosmos upgrade handler (golang/cosmos/app/upgrade.go), for
+        //     chains known there; and
+        //   * upgradePlan.info.vatOptionUpdates: proposer-supplied via the
+        //     upgrade proposal's info JSON.
+        // All chain selection is done cosmos-side; cosmic-swingset makes no
+        // chainID decision. Applying it here — before core proposals run and
+        // before COMMIT_BLOCK — gets it applied and recorded in consensus for
+        // every later block.
+        const vatOptionUpdates = [
+          ...(upgradeDetails?.vatOptionUpdates || []),
+          ...(upgradeInfoVatOptionUpdates || []),
+        ];
+        if (vatOptionUpdates.length) {
+          // Just for a clearer error if this were ever reached during
+          // bootstrap.
+          (upgradeDetails && !isBootstrap) ||
+            Fail`vat option updates are only supported during a software upgrade, not chain bootstrap`;
+          applyVatOptionUpdates(kernelStorage.kvStore, vatOptionUpdates);
+        }
 
         if (isBootstrap) {
           // This only runs for the very first block on the chain.

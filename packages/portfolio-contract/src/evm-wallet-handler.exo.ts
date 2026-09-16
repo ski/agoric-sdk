@@ -3,18 +3,23 @@
  * and holding portfolios for EVM accounts.
  * @see {@link prepareEVMWalletHandlerKit}
  */
-import { makeTracer, type ERemote, type Remote } from '@agoric/internal';
+import {
+  makeTracer,
+  type ERemote,
+  type Remote,
+  type TypedPattern,
+} from '@agoric/internal';
 import type { StorageNode } from '@agoric/internal/src/lib-chainStorage.js';
+import type { Bech32Address } from '@agoric/orchestration';
 import type { WithSignature } from '@agoric/orchestration/src/utils/viem.js';
+import { getAddress } from '@agoric/orchestration/src/vendor/viem/viem-address.js';
 import {
   encodeType,
   getTypesForEIP712Domain,
   hashStruct,
   isHex,
   recoverTypedDataAddress,
-  validateTypedData,
 } from '@agoric/orchestration/src/vendor/viem/viem-typedData.js';
-import { getAddress } from '@agoric/orchestration/src/vendor/viem/viem-address.js';
 import type { StatusFor } from '@agoric/portfolio-api';
 import type {
   YmaxFullDomain,
@@ -27,6 +32,7 @@ import {
   type PermitDetails,
   type YmaxOperationDetails,
 } from '@agoric/portfolio-api/src/evm-wallet/message-handler-helpers.js';
+import { portfolioPermissionsFromEIP712 } from '@agoric/portfolio-api/src/portfolio-permissions.js';
 import { provideLazy, type MapStore } from '@agoric/store';
 import type { TimerService } from '@agoric/time';
 import { VowShape, type Vow, type VowTools } from '@agoric/vow';
@@ -44,6 +50,13 @@ import type { PortfolioKit } from './portfolio.exo.ts';
 const trace = makeTracer('PEWH');
 
 const MAX_DEADLINE_OFFSET = 60n * 60n * 24n; // 1 day in seconds
+const MAX_SAFE_AGENT_ID = BigInt(Number.MAX_SAFE_INTEGER);
+
+const agentIdFromEIP712 = (agentId: bigint): number => {
+  (agentId > 0n && agentId <= MAX_SAFE_AGENT_ID) ||
+    Fail`invalid delegation agent id ${agentId}`;
+  return Number(agentId);
+};
 
 type EIP712Data = WithSignature<
   YmaxStandaloneOperationData | YmaxPermitWitnessTransferFromData
@@ -52,7 +65,10 @@ type EIP712Data = WithSignature<
 type PortfolioEVMFacet = PortfolioKit['evmHandler'];
 interface PortfolioContractPublicFacet {
   openPortfolioFromEVM(
-    data: YmaxOperationDetails<'OpenPortfolio'>['data'],
+    data:
+      | YmaxOperationDetails<'OpenPortfolio'>['data']
+      | YmaxOperationDetails<'OpenPortfolioWithAutoFeatures'>['data']
+      | YmaxOperationDetails<'OpenPortfolioWithGrant'>['data'],
     permitDetails: PermitDetails,
   ): Promise<{
     evmHandler: PortfolioEVMFacet;
@@ -196,6 +212,7 @@ export const prepareEVMPortfolioOperationManager = (
     undefined,
     (data: {
       wallet: EVMWallet;
+      address?: Address;
       storageNode: Remote<StorageNode>;
       nonce: bigint;
       deadline: bigint;
@@ -245,7 +262,9 @@ export const prepareEVMPortfolioOperationManager = (
       },
       BasicOutcomeWatcher: {
         onFulfilled(result: unknown) {
-          const { storageNode, nonce, deadline } = this.state;
+          const { storageNode, address, nonce, deadline } = this.state;
+
+          trace('fulfilled', address, nonce, result);
 
           publishStatus<'evmWallet'>(storageNode, {
             updated: 'messageUpdate',
@@ -256,7 +275,9 @@ export const prepareEVMPortfolioOperationManager = (
           });
         },
         onRejected(reason: unknown) {
-          const { storageNode, nonce, deadline } = this.state;
+          const { storageNode, address, nonce, deadline } = this.state;
+
+          trace('rejected', address, nonce, reason);
 
           publishStatus<'evmWallet'>(storageNode, {
             updated: 'messageUpdate',
@@ -296,6 +317,7 @@ export const prepareEVMPortfolioOperationManager = (
 
       const { BasicOutcomeWatcher, OpenOutcomeWatcher } = makeOutcomeHandlers({
         wallet,
+        address,
         storageNode,
         nonce,
         deadline,
@@ -304,7 +326,9 @@ export const prepareEVMPortfolioOperationManager = (
       await null;
       try {
         const portfolioId =
-          operationDetails.operation !== 'OpenPortfolio'
+          operationDetails.operation !== 'OpenPortfolio' &&
+          operationDetails.operation !== 'OpenPortfolioWithAutoFeatures' &&
+          operationDetails.operation !== 'OpenPortfolioWithGrant'
             ? operationDetails.data.portfolio
             : undefined;
         const portfolio =
@@ -318,7 +342,9 @@ export const prepareEVMPortfolioOperationManager = (
         );
 
         switch (operationDetails.operation) {
-          case 'OpenPortfolio': {
+          case 'OpenPortfolio':
+          case 'OpenPortfolioWithAutoFeatures':
+          case 'OpenPortfolioWithGrant': {
             const { permitDetails, data } = operationDetails;
             if (!permitDetails) {
               throw Fail`Missing permit details for OpenPortfolio operation`;
@@ -371,9 +397,54 @@ export const prepareEVMPortfolioOperationManager = (
 
             return watch(result, BasicOutcomeWatcher);
           }
-          default:
-            // @ts-expect-error exhaustiveness check
-            Fail`Unsupported operation: ${q(operationDetails.operation)}`;
+          case 'Grant': {
+            const {
+              data: { accountHolder, permissions },
+            } = operationDetails;
+
+            const result = E(portfolio!).grant(
+              // cast from EIP-712 string to agoric1 Bech32 address
+              // The Bech32Address type helps with static checking but
+              // we don't rely on it for correctness: the string will
+              // be looked up in NamesByAddress.
+              accountHolder as Bech32Address,
+              portfolioPermissionsFromEIP712(permissions),
+            );
+
+            return watch(result, BasicOutcomeWatcher);
+          }
+          case 'ChangePermissions': {
+            const {
+              data: { agentId, permissions },
+            } = operationDetails;
+            const result = E(portfolio!).changePermissions(
+              agentIdFromEIP712(agentId),
+              portfolioPermissionsFromEIP712(permissions),
+            );
+            return watch(result, BasicOutcomeWatcher);
+          }
+          case 'Revoke': {
+            const {
+              data: { agentId },
+            } = operationDetails;
+            const result = E(portfolio!).revoke(agentIdFromEIP712(agentId));
+            return watch(result, BasicOutcomeWatcher);
+          }
+          case 'SetAutoFeatures': {
+            const {
+              data: { features },
+            } = operationDetails;
+
+            const result = E(portfolio!).setAutoFeatures(features);
+
+            return watch(result, BasicOutcomeWatcher);
+          }
+          default: {
+            const { operation } = operationDetails;
+            // Iff the switch cases are exhaustive, `operation` is `never`.
+            operation satisfies never;
+            Fail`Unsupported operation: ${q(operation)}`;
+          }
         }
       } catch (e) {
         return BasicOutcomeWatcher.onRejected(e);
@@ -386,7 +457,7 @@ type EVMPortfolioOperationManager = ReturnType<
   typeof prepareEVMPortfolioOperationManager
 >;
 
-export const EIP712DataShape = M.splitRecord(
+export const EIP712DataShape: TypedPattern<EIP712Data> = M.splitRecord(
   {
     domain: M.any(),
     types: M.record(),
@@ -397,7 +468,7 @@ export const EIP712DataShape = M.splitRecord(
   {
     verifiedSigner: M.string(),
   },
-);
+) as TypedPattern<EIP712Data>;
 
 /**
  * Prepare an EVM Wallet message handler exoClass. This is the inner factory
@@ -432,7 +503,6 @@ export const prepareEVMWalletMessageHandler = (
     isHex,
     hashStruct,
     recoverTypedDataAddress,
-    validateTypedData,
     encodeType,
     getTypesForEIP712Domain,
   });
@@ -495,7 +565,10 @@ export const prepareEVMWalletMessageHandler = (
             },
           );
 
-          trace('extracted details', details);
+          trace(
+            `extracted details (${verifiedSigner ? 'verified' : 'recovered'} signer)`,
+            details,
+          );
 
           const { nonce, deadline, ...operationDetails } = details;
 
