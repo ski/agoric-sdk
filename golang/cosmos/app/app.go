@@ -1086,7 +1086,7 @@ func (app *GaiaApp) initController(ctx sdk.Context, bootstrap bool) {
 		IsBootstrap:    bootstrap,
 		Params:         app.SwingSetKeeper.GetParams(ctx),
 		ResolvedConfig: swingsetConfig,
-		SupplyCoins:    sdk.NewCoins(app.BankKeeper.GetSupply(ctx, "uist")),
+		SupplyCoins:    sdk.NewCoins(app.BankKeeper.GetSupply(ctx, "umoi")),
 		UpgradeDetails: app.upgradeDetails,
 		// See CAVEAT in cosmosInitAction.
 		StoragePort:     app.vstoragePort,

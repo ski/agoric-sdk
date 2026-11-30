@@ -612,13 +612,9 @@ export const addBankAssets = async ({
     initialSupply,
     bridgeManager: bridgeManagerP,
     loadCriticalVat,
-    startUpgradable,
     zoe,
   },
   produce: { bankManager, bldIssuerKit },
-  installation: {
-    consume: { mintHolder },
-  },
   issuer: { produce: produceIssuer },
   brand: { produce: produceBrand },
 }) => {
@@ -628,25 +624,17 @@ export const addBankAssets = async ({
     initialSupply,
   ]);
   const runKit = { issuer: stableIssuer, brand: stableBrand, payment };
-  const terms = harden({
-    keyword: Stake.symbol,
-    assetKind: Stake.assetKind,
-    displayInfo: Stake.displayInfo,
-  });
 
-  const { creatorFacet: bldMint, publicFacet: bldIssuer } = await E(
-    startUpgradable,
-  )({
-    installation: mintHolder,
-    label: Stake.symbol,
-    terms,
-  });
-
-  const bldBrand = await E(bldIssuer).getBrand();
-  const bldKit = /** @type {IssuerKit<'nat'>} */ (
-    harden({ mint: bldMint, issuer: bldIssuer, brand: bldBrand })
+  // ADR 0165 (moimoi fork): full denom unification. Stake and Stable share
+  // one denom (umoi) and one brand (MOI) -- there is no second, separately
+  // minted BLD asset on this private few-validator chain, so BLD's
+  // issuer/brand/kit slots alias the same MOI kit rather than a dead local
+  // mint, and only one vbank asset is ever registered under `umoi`.
+  bldIssuerKit.resolve(
+    /** @type {IssuerKit<'nat'>} */ (
+      harden({ issuer: runKit.issuer, brand: runKit.brand })
+    ),
   );
-  bldIssuerKit.resolve(bldKit);
 
   const assetAdmin = E(agoricNamesAdmin).lookupAdmin('vbankAsset');
 
@@ -672,24 +660,16 @@ export const addBankAssets = async ({
     );
   }
 
-  produceIssuer.BLD.resolve(bldKit.issuer);
+  produceIssuer.BLD.resolve(runKit.issuer);
   produceIssuer.IST.resolve(runKit.issuer);
-  produceBrand.BLD.resolve(bldKit.brand);
+  produceBrand.BLD.resolve(runKit.brand);
   produceBrand.IST.resolve(runKit.brand);
-  await Promise.all([
-    E(bankMgr).addAsset(
-      Stake.denom,
-      Stake.symbol,
-      Stake.proposedName,
-      bldKit, // with mint
-    ),
-    E(bankMgr).addAsset(
-      Stable.denom,
-      Stable.symbol,
-      Stable.proposedName,
-      runKit, // without mint, with payment
-    ),
-  ]);
+  await E(bankMgr).addAsset(
+    Stable.denom,
+    Stable.symbol,
+    Stable.proposedName,
+    runKit, // without mint, with payment
+  );
 };
 harden(addBankAssets);
 
@@ -797,15 +777,11 @@ export const BASIC_BOOTSTRAP_PERMITS = {
       bridgeManager: 'bridge',
       // TODO: re-org loadCriticalVat to be subject to permits
       loadCriticalVat: true,
-      startUpgradable: true,
       zoe: true,
     },
     produce: {
       bankManager: 'bank',
       bldIssuerKit: true,
-    },
-    installation: {
-      consume: { centralSupply: 'zoe', mintHolder: 'zoe' },
     },
     issuer: { produce: { BLD: 'BLD', IST: 'zoe' } },
     brand: { produce: { BLD: 'BLD', IST: 'zoe' } },

@@ -103,7 +103,10 @@ scenario1-run-chain:
 scenario1-run-client:
 	AG_SOLO_BASEDIR=$$PWD/t9/$(BASE_PORT) $(AG_SOLO) setup --network-config=http://localhost:8001/network-config --webport=$(BASE_PORT)
 
-BOOT_COINS=1000000000000000ubld,500000000000000uist,100provisionpass,100sendpacketpass,1000000000000ibc/toyusdc,1000000000000ibc/toyatom
+# ADR 0165 (moimoi fork): full denom unification -- umoi is the only real
+# coin (was 1e15 ubld + 5e14 uist, plus the +21e12 ADR 0111 Sec3 post-genesis
+# treasury mint, now folded directly into the genesis balance instead).
+BOOT_COINS=1521000000000000umoi,100provisionpass,100sendpacketpass,1000000000000ibc/toyusdc,1000000000000ibc/toyatom
 
 # Deprecated.
 scenario2-setup-nobuild: scenario2-setup
@@ -113,6 +116,12 @@ scenario2-setup:
 	mkdir -p t1/bootstrap
 	# Init the chain node.
 	$(AGCH) --home=t1/n0 init scenario2-chain --chain-id=$(CHAIN_ID)
+	# ADR 0165 (moimoi fork): force the staking/mint/gov denom to umoi before
+	# any gentx/add-genesis-account runs, since those need bond_denom to
+	# already match the delegation coin's denom.
+	jq '. * { app_state: { staking: { params: { bond_denom: "umoi" } }, mint: { params: { mint_denom: "umoi" } }, gov: { params: { min_deposit: [ { denom: "umoi", amount: .app_state.gov.params.min_deposit[0].amount } ] } } } }' \
+		t1/n0/config/genesis.json > t1/n0/config/genesis2.json
+	mv t1/n0/config/genesis2.json t1/n0/config/genesis.json
 	# Init all the ag-solos, ensuring only the first one uses the $SOLO_MNEMONIC, if any.
 	set -e; \
 		for port in `seq $(BASE_PORT) $$(($(BASE_PORT) + $(NUM_SOLOS) - 1))`; do \
@@ -128,7 +137,7 @@ scenario2-setup:
 	$(AGCH) --home=t1/bootstrap keys show -a bootstrap --keyring-backend=test > t1/bootstrap-address
 	$(AGCH) --home=t1/n0 add-genesis-account `cat t1/bootstrap-address` $(BOOT_COINS)
 	# Create the (singleton) chain node.
-	$(AGCH) --home=t1/n0 --keyring-dir=t1/bootstrap gentx --keyring-backend=test bootstrap 73000000ubld --chain-id=$(CHAIN_ID)
+	$(AGCH) --home=t1/n0 --keyring-dir=t1/bootstrap gentx --keyring-backend=test bootstrap 73000000umoi --chain-id=$(CHAIN_ID)
 	$(AGCH) --home=t1/n0 collect-gentxs
 	$(AGCH) --home=t1/n0 validate-genesis
 	NODE_OPTIONS= ../agoric-cli/bin/agoric set-defaults --enable-cors --export-metrics ag-chain-cosmos t1/n0/config

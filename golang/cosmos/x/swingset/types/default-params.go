@@ -58,7 +58,7 @@ var (
 	// fraction of this `fee_unit_price` as controlled by the below
 	// `beans_per_unit` "feeUnit".
 	// TODO: create the cost model we want, and update these to be more principled.
-	DefaultFeeUnitPrice = sdk.NewCoins(sdk.NewInt64Coin("ubld", 1_000_000)) // 1 BLD
+	DefaultFeeUnitPrice = sdk.NewCoins(sdk.NewInt64Coin("umoi", 1_000_000)) // 1 MOI
 
 	// The count of "beans" into which `fee_unit_price` is divided.
 	// Larger numbers make for smaller beans, and we expect values to be rather
@@ -79,7 +79,7 @@ var (
 	DefaultInstallationDeadlineSeconds int64 = 24 * 60 * 60 // 24 hours
 
 	DefaultPowerFlagFees = []PowerFlagFee{
-		NewPowerFlagFee(PowerFlagSmartWallet, sdk.NewCoins(sdk.NewInt64Coin("ubld", 10_000_000))),
+		NewPowerFlagFee(PowerFlagSmartWallet, sdk.NewCoins(sdk.NewInt64Coin("umoi", 10_000_000))),
 	}
 
 	DefaultInboundQueueMax = int32(1_000)
