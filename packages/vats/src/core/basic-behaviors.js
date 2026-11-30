@@ -612,9 +612,13 @@ export const addBankAssets = async ({
     initialSupply,
     bridgeManager: bridgeManagerP,
     loadCriticalVat,
+    startUpgradable,
     zoe,
   },
   produce: { bankManager, bldIssuerKit },
+  installation: {
+    consume: { mintHolder },
+  },
   issuer: { produce: produceIssuer },
   brand: { produce: produceBrand },
 }) => {
@@ -624,17 +628,25 @@ export const addBankAssets = async ({
     initialSupply,
   ]);
   const runKit = { issuer: stableIssuer, brand: stableBrand, payment };
+  const terms = harden({
+    keyword: Stake.symbol,
+    assetKind: Stake.assetKind,
+    displayInfo: Stake.displayInfo,
+  });
 
-  // ADR 0165 (moimoi fork): full denom unification. Stake and Stable share
-  // one denom (umoi) and one brand (MOI) -- there is no second, separately
-  // minted BLD asset on this private few-validator chain, so BLD's
-  // issuer/brand/kit slots alias the same MOI kit rather than a dead local
-  // mint, and only one vbank asset is ever registered under `umoi`.
-  bldIssuerKit.resolve(
-    /** @type {IssuerKit<'nat'>} */ (
-      harden({ issuer: runKit.issuer, brand: runKit.brand })
-    ),
+  const { creatorFacet: bldMint, publicFacet: bldIssuer } = await E(
+    startUpgradable,
+  )({
+    installation: mintHolder,
+    label: Stake.symbol,
+    terms,
+  });
+
+  const bldBrand = await E(bldIssuer).getBrand();
+  const bldKit = /** @type {IssuerKit<'nat'>} */ (
+    harden({ mint: bldMint, issuer: bldIssuer, brand: bldBrand })
   );
+  bldIssuerKit.resolve(bldKit);
 
   const assetAdmin = E(agoricNamesAdmin).lookupAdmin('vbankAsset');
 
@@ -660,10 +672,15 @@ export const addBankAssets = async ({
     );
   }
 
-  produceIssuer.BLD.resolve(runKit.issuer);
+  produceIssuer.BLD.resolve(bldKit.issuer);
   produceIssuer.IST.resolve(runKit.issuer);
-  produceBrand.BLD.resolve(runKit.brand);
+  produceBrand.BLD.resolve(bldKit.brand);
   produceBrand.IST.resolve(runKit.brand);
+  // ADR 0165 (moimoi fork): full denom unification -- umoi is the ONLY
+  // bank-registered asset. BLD keeps its own local, bank-disconnected ERTP
+  // mint (unchanged from upstream, so this stays a minimal, low-risk diff)
+  // but is deliberately never addAsset()'d under its own denom, since that
+  // denom no longer exists at genesis and would collide with Stable's.
   await E(bankMgr).addAsset(
     Stable.denom,
     Stable.symbol,
@@ -777,11 +794,15 @@ export const BASIC_BOOTSTRAP_PERMITS = {
       bridgeManager: 'bridge',
       // TODO: re-org loadCriticalVat to be subject to permits
       loadCriticalVat: true,
+      startUpgradable: true,
       zoe: true,
     },
     produce: {
       bankManager: 'bank',
       bldIssuerKit: true,
+    },
+    installation: {
+      consume: { centralSupply: 'zoe', mintHolder: 'zoe' },
     },
     issuer: { produce: { BLD: 'BLD', IST: 'zoe' } },
     brand: { produce: { BLD: 'BLD', IST: 'zoe' } },
