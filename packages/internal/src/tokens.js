@@ -19,7 +19,7 @@ const NAT = 'nat';
 // live denom. Only Stable is ever bank-registered.
 export const Stable = harden(
   /** @type {const} */ ({
-    symbol: 'MOI',
+    symbol: 'IST',
     denom: 'umoi',
     proposedName: 'moimoi token',
     assetKind: NAT,
