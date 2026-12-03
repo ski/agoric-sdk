@@ -1,0 +1,12 @@
+{
+  "name": "diag-ibc-purse",
+  "script": "diag-ibc-purse.js",
+  "permit": "diag-ibc-purse-permit.json",
+  "bundles": [
+    {
+      "entrypoint": "@agoric/vats/src/proposals/diag-ibc-purse-proposal.js",
+      "bundleID": "b1-f9881a242b571160d54b0a642313b548790e64c7e6dedecf9b348c743c7bde839c2bcfa735a84244d6e0f01f4b866a3d4b917b4c73f70e9af213476a31d56545",
+      "fileName": "/home/ski/.agoric/cache/b1-f9881a242b571160d54b0a642313b548790e64c7e6dedecf9b348c743c7bde839c2bcfa735a84244d6e0f01f4b866a3d4b917b4c73f70e9af213476a31d56545.json"
+    }
+  ]
+}

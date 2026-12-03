@@ -1,0 +1,12 @@
+{
+  "name": "register-ibc-asset",
+  "script": "register-ibc-asset.js",
+  "permit": "register-ibc-asset-permit.json",
+  "bundles": [
+    {
+      "entrypoint": "@agoric/vats/src/proposals/register-ibc-asset-proposal.js",
+      "bundleID": "b1-91a1d7543e856183b13626c0337fac27071de472615143ee4c194be02e543e8e568560cb40652099195c83cb37ec4cb185d4a5d458229093f86417d9fe31e87f",
+      "fileName": "/home/ski/.agoric/cache/b1-91a1d7543e856183b13626c0337fac27071de472615143ee4c194be02e543e8e568560cb40652099195c83cb37ec4cb185d4a5d458229093f86417d9fe31e87f.json"
+    }
+  ]
+}

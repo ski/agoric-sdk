@@ -1,0 +1,26 @@
+{
+  "consume": {
+    "bankManager": true,
+    "startUpgradable": true,
+    "agoricNamesAdmin": "makeCoreProposalBehavior",
+    "vatAdminSvc": "makeCoreProposalBehavior",
+    "zoe": "makeCoreProposalBehavior"
+  },
+  "installation": {
+    "consume": {
+      "mintHolder": true
+    },
+    "produce": "makeCoreProposalBehavior"
+  },
+  "namedVat": {
+    "consume": {
+      "board": "board"
+    }
+  },
+  "evaluateBundleCap": "makeCoreProposalBehavior",
+  "modules": {
+    "utils": {
+      "runModuleBehaviors": "makeCoreProposalBehavior"
+    }
+  }
+}

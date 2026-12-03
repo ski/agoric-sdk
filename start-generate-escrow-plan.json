@@ -1,0 +1,17 @@
+{
+  "name": "start-generate-escrow",
+  "script": "start-generate-escrow.js",
+  "permit": "start-generate-escrow-permit.json",
+  "bundles": [
+    {
+      "entrypoint": "@agoric/zoe/src/contracts/generate-escrow.js",
+      "bundleID": "b1-9426ce0b1a5c6ee46e46e81ca5b47f59c66be4712c99fe0d2f7fc461efb03b5d435d1c15b3bee5f698a55d7ffcea03e7c6f610d99b473c2a20ea13285fe3aa54",
+      "fileName": "/home/moimoi/.agoric/cache/b1-9426ce0b1a5c6ee46e46e81ca5b47f59c66be4712c99fe0d2f7fc461efb03b5d435d1c15b3bee5f698a55d7ffcea03e7c6f610d99b473c2a20ea13285fe3aa54.json"
+    },
+    {
+      "entrypoint": "@agoric/vats/src/proposals/start-generate-escrow-proposal.js",
+      "bundleID": "b1-f48cc3cad4c762ef7ea46a7d7aafe69abf9b2514f88403c434b1d67d347c060a33d3949ba11c109e081c1a45113f4a6396c682fc06c46d5f577f860c9afa65d7",
+      "fileName": "/home/moimoi/.agoric/cache/b1-f48cc3cad4c762ef7ea46a7d7aafe69abf9b2514f88403c434b1d67d347c060a33d3949ba11c109e081c1a45113f4a6396c682fc06c46d5f577f860c9afa65d7.json"
+    }
+  ]
+}

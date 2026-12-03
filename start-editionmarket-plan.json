@@ -5,13 +5,13 @@
   "bundles": [
     {
       "entrypoint": "@agoric/zoe/src/contracts/i-spike/edition-market.js",
-      "bundleID": "b1-7aec49e7918994ab23cea897ef36a8797a7673238838452399caae6e5e8b5804d710d0a223c4e0332a8a3a050a898463ffa893b7c98a4b0576177325845903d8",
-      "fileName": "/home/ski/.agoric/cache/b1-7aec49e7918994ab23cea897ef36a8797a7673238838452399caae6e5e8b5804d710d0a223c4e0332a8a3a050a898463ffa893b7c98a4b0576177325845903d8.json"
+      "bundleID": "b1-7890f2ff2e9cc03d5b3f49244686bd584992576b16fbaae65b952fc1089b8bb7731acc498ba0afa17e38cb9bcb44096822acdf8bf7dcacb029bca9753f11f17e",
+      "fileName": "/home/moimoi/.agoric/cache/b1-7890f2ff2e9cc03d5b3f49244686bd584992576b16fbaae65b952fc1089b8bb7731acc498ba0afa17e38cb9bcb44096822acdf8bf7dcacb029bca9753f11f17e.json"
     },
     {
       "entrypoint": "@agoric/vats/src/proposals/start-editionmarket-proposal.js",
-      "bundleID": "b1-505f21ed39e5fe2f94ba99515cd61f2b0808ebb287216004d1b925c468c46fc507cf2ffec6351858b2e8de5af2973f12775242529073ebf68377b3e3278349ec",
-      "fileName": "/home/ski/.agoric/cache/b1-505f21ed39e5fe2f94ba99515cd61f2b0808ebb287216004d1b925c468c46fc507cf2ffec6351858b2e8de5af2973f12775242529073ebf68377b3e3278349ec.json"
+      "bundleID": "b1-68f6ad65daa09f639adfc01a88a56263cd514068adb6ec98ec03d9eb250d800f40fe66a440f47fecc35a57d0b27f71e00422a7966e4ce05fcc199a6c1e816474",
+      "fileName": "/home/moimoi/.agoric/cache/b1-68f6ad65daa09f639adfc01a88a56263cd514068adb6ec98ec03d9eb250d800f40fe66a440f47fecc35a57d0b27f71e00422a7966e4ce05fcc199a6c1e816474.json"
     }
   ]
 }

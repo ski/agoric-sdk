@@ -21,16 +21,24 @@ export const startFeedAuction = async (permittedPowers, config) => {
   const installation = await E(agoricNames).lookup('installation', 'feedAuction');
   const storageNode = await E(chainStorage).makeChildNode('moimoiFeedAuction');
   const istIssuer = await E(agoricNames).lookup('issuer', 'IST');
+  let monetaryPolicy;
+  try {
+    const mpInst = await E(agoricNames).lookup('instance', 'monetaryPolicy');
+    monetaryPolicy = await E(zoe).getPublicFacet(mpInst);
+  } catch { monetaryPolicy = undefined; }
 
   const { instance } = await E(zoe).startInstance(
     installation,
     harden({ Capital: istIssuer }), // bids give Capital; refunds/payouts move offer-safely inside Zoe
     harden({}),
-    harden({ namesByAddress, storageNode, timerService: chainTimerService }),
+    harden({ namesByAddress, storageNode, timerService: chainTimerService, ...(monetaryPolicy ? { monetaryPolicy } : {}) }),
   );
   produceInstance.reset();
   produceInstance.resolve(instance);
-  await E(E(agoricNamesAdmin).lookupAdmin('instance')).update('feedAuction', instance);
+  // NB: no explicit agoricNamesAdmin.lookupAdmin('instance').update() — the `instance: {produce}`
+  // permit already registers this; a redundant second update() silently kills the rest of this
+  // behavior on this chain (found live 2026-11-30).
+  void agoricNamesAdmin;
   console.log('feedAuction started + published to agoricNames.instance');
 };
 harden(startFeedAuction);

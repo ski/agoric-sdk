@@ -1,0 +1,28 @@
+{
+  "consume": {
+    "agoricNames": true,
+    "agoricNamesAdmin": "makeCoreProposalBehavior",
+    "chainStorage": true,
+    "zoe": "makeCoreProposalBehavior",
+    "vatAdminSvc": "makeCoreProposalBehavior"
+  },
+  "namedVat": {
+    "consume": {
+      "board": "board"
+    }
+  },
+  "instance": {
+    "produce": {
+      "ammPool": true
+    }
+  },
+  "evaluateBundleCap": "makeCoreProposalBehavior",
+  "installation": {
+    "produce": "makeCoreProposalBehavior"
+  },
+  "modules": {
+    "utils": {
+      "runModuleBehaviors": "makeCoreProposalBehavior"
+    }
+  }
+}

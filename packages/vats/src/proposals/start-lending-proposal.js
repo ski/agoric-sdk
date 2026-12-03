@@ -30,6 +30,11 @@ export const startLendingRegistry = async (permittedPowers, config) => {
   // starts EMPTY; the platform funds it afterward via makeFundInvitation (an offer, like any value op). Without
   // this issuer the contract stays signatures-only — so this single line flips lending from ledger to coin.
   const istIssuer = await E(agoricNames).lookup('issuer', 'IST');
+  let monetaryPolicy;
+  try {
+    const mpInst = await E(agoricNames).lookup('instance', 'monetaryPolicy');
+    monetaryPolicy = await E(zoe).getPublicFacet(mpInst);
+  } catch { monetaryPolicy = undefined; }
   const { instance } = await E(zoe).startInstance(
     installation,
     harden({ Pool: istIssuer }), // the lender pool's IST — value now moves offer-safely INSIDE Zoe
@@ -37,11 +42,14 @@ export const startLendingRegistry = async (permittedPowers, config) => {
     // namesByAddress: pay the claim seller/holder (ADR 0021/0022). lenderPayoutAddress: the lender of first
     // resort's wallet (= PROTOCOL_ADDRESS) — the redeem/claim-buy use it to tell a pool-held claim (replenish the
     // pool) from a SOLD one (settle the holder), per ADR 0025.
-    harden({ timerService: chainTimerService, storageNode, ownership, namesByAddress, lenderPayoutAddress: 'agoric1275x9n0jhwwqc7nsluh4xrnyq2k6hsjwdzxx5p' }),
+    harden({ timerService: chainTimerService, storageNode, ownership, namesByAddress, lenderPayoutAddress: 'agoric1275x9n0jhwwqc7nsluh4xrnyq2k6hsjwdzxx5p', ...(monetaryPolicy ? { monetaryPolicy } : {}) }),
   );
   produceInstance.reset();
   produceInstance.resolve(instance);
-  await E(E(agoricNamesAdmin).lookupAdmin('instance')).update('lendingRegistry', instance);
+  // NB: no explicit agoricNamesAdmin.lookupAdmin('instance').update() — see start-ownership-proposal.js's
+  // identical note; the `instance: {produce}` permit already registers this, and a redundant second
+  // update() silently kills the rest of this behavior on this chain.
+  void agoricNamesAdmin;
   console.log('lendingRegistry started + published to agoricNames.instance (loan + post, one vat)');
 };
 harden(startLendingRegistry);

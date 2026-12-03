@@ -1,0 +1,12 @@
+{
+  "name": "register-moi-name",
+  "script": "register-moi-name.js",
+  "permit": "register-moi-name-permit.json",
+  "bundles": [
+    {
+      "entrypoint": "@agoric/vats/src/proposals/register-ibc-asset-name-proposal.js",
+      "bundleID": "b1-b496416cc4fa051d3d6fc07a978cc019108ec86352f86ca05259edefef9a0a337022eea690cc74ed999605251d2f67ece908ccf401d7fe3d61cfaf81906a4caf",
+      "fileName": "/home/ski/.agoric/cache/b1-b496416cc4fa051d3d6fc07a978cc019108ec86352f86ca05259edefef9a0a337022eea690cc74ed999605251d2f67ece908ccf401d7fe3d61cfaf81906a4caf.json"
+    }
+  ]
+}

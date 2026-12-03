@@ -1,0 +1,23 @@
+{
+  "consume": {
+    "agoricNames": true,
+    "agoricNamesAdmin": "makeCoreProposalBehavior",
+    "namesByAddress": true,
+    "zoe": "makeCoreProposalBehavior",
+    "vatAdminSvc": "makeCoreProposalBehavior"
+  },
+  "instance": {
+    "produce": {
+      "royaltyMarket": true
+    }
+  },
+  "evaluateBundleCap": "makeCoreProposalBehavior",
+  "installation": {
+    "produce": "makeCoreProposalBehavior"
+  },
+  "modules": {
+    "utils": {
+      "runModuleBehaviors": "makeCoreProposalBehavior"
+    }
+  }
+}

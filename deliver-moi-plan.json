@@ -1,0 +1,12 @@
+{
+  "name": "deliver-moi",
+  "script": "deliver-moi.js",
+  "permit": "deliver-moi-permit.json",
+  "bundles": [
+    {
+      "entrypoint": "@agoric/vats/src/proposals/deliver-moi-proposal.js",
+      "bundleID": "b1-0259c5ad359af638d14aa794a24128a51307671a894f685b1c40db93b0bc1e7e362664591e754e0c72e78dea07480dd51f375dda56ea661cb0222d1b408501b6",
+      "fileName": "/home/ski/.agoric/cache/b1-0259c5ad359af638d14aa794a24128a51307671a894f685b1c40db93b0bc1e7e362664591e754e0c72e78dea07480dd51f375dda56ea661cb0222d1b408501b6.json"
+    }
+  ]
+}

@@ -27,7 +27,7 @@ import { M } from '@agoric/store';
 
 export const start = async (zcf, privateArgs) => {
   const { Price: priceBrand } = zcf.getTerms().brands;
-  const { namesByAddress } = privateArgs;
+  const { namesByAddress, monetaryPolicy } = privateArgs;
 
   const receiptMint = await zcf.makeZCFMint('Receipt', AssetKind.SET);
   const { brand: receiptBrand } = receiptMint.getIssuerRecord();
@@ -45,13 +45,24 @@ export const start = async (zcf, privateArgs) => {
         async (buyerSeat, offerArgs) => {
           // ROBUSTNESS: always settle the seat so a throw can't freeze the shared wallet; the swap is offer-safe.
           try {
-            const { grantId, recipients } = offerArgs || {};
+            const { grantId, recipients, burnValue = '0' } = offerArgs || {};
             if (!grantId) throw Error('grantId required');
             const rs = (recipients || []).map(r => harden({ address: r.address, value: BigInt(r.value) }));
-            if (rs.length === 0) throw Error('at least one recipient required');
+            const burnAmt = BigInt(burnValue || '0');
+            if (burnAmt < 0n) throw Error('burnValue must be non-negative');
+            if (rs.length === 0 && burnAmt === 0n) throw Error('at least one recipient required');
             if (rs.some(r => r.value < 0n)) throw Error('recipient values must be non-negative');
-            const total = rs.reduce((s, r) => s + r.value, 0n);
+            const recipientsTotal = rs.reduce((s, r) => s + r.value, 0n);
+            const total = recipientsTotal + burnAmt;
             if (total <= 0n) throw Error('split total must be positive');
+
+            // ADR 0155 — When Monetary Policy Contract is wired, enforce burnAmt >= requiredBurn(total).
+            if (monetaryPolicy) {
+              const minBurn = BigInt(await E(monetaryPolicy).requiredBurn(total));
+              if (burnAmt < minBurn) {
+                throw Error(`insufficient protocol burn: got ${burnAmt}, required >= ${minBurn}`);
+              }
+            }
 
             // OFFER SAFETY (1/2): resolve EVERY payee's depositFacet BEFORE taking the buyer's Price. An
             // unresolvable recipient (e.g. an un-provisioned address) throws HERE — before any rearrange — so
@@ -82,14 +93,19 @@ export const start = async (zcf, privateArgs) => {
             buyerSeat.exit();
             tmp.exit();
 
-            // distribute the proceeds to every (pre-resolved) payee — withdraw then deposit to the real account.
+            // distribute the proceeds to every (pre-resolved) payee — withdraw then deposit to the real account,
+            // and extinguish any protocol burn leg via monetaryPolicy.
             const payments = [];
             for (const r of rs) {
               payments.push(await withdrawFromSeat(zcf, proceeds, harden({ Price: AmountMath.make(priceBrand, r.value) })));
             }
+            const burnPmt = burnAmt > 0n
+              ? await withdrawFromSeat(zcf, proceeds, harden({ Price: AmountMath.make(priceBrand, burnAmt) }))
+              : null;
             proceeds.exit();
             await Promise.all(facets.map((facet, i) => E(facet).receive(payments[i].Price)));
-            return harden({ ok: true, grantId, total });
+            if (burnPmt && monetaryPolicy) await E(monetaryPolicy).burnPayment(burnPmt.Price);
+            return harden({ ok: true, grantId, total, burned: burnAmt.toString() });
           } catch (err) {
             if (!buyerSeat.hasExited()) buyerSeat.exit(err); // exit with error → Zoe refunds the give
             return harden({ ok: false, reason: `pay error: ${err && err.message ? err.message : String(err)}` });

@@ -21,16 +21,24 @@ export const startCreatorMarket = async (permittedPowers, config) => {
   const installation = await E(agoricNames).lookup('installation', 'creatorMarket');
   const storageNode = await E(chainStorage).makeChildNode('moimoiMarket');
   const istIssuer = await E(agoricNames).lookup('issuer', 'IST');
+  let monetaryPolicy;
+  try {
+    const mpInst = await E(agoricNames).lookup('instance', 'monetaryPolicy');
+    monetaryPolicy = await E(zoe).getPublicFacet(mpInst);
+  } catch { monetaryPolicy = undefined; }
 
   const { instance } = await E(zoe).startInstance(
     installation,
     harden({ Capital: istIssuer }), // the markets' IST — invest/redeem/income move offer-safely INSIDE Zoe
     harden({}),
-    harden({ namesByAddress, storageNode, timerService: chainTimerService }), // timerService → ADR 0032 §F soft-lock expiry
+    harden({ namesByAddress, storageNode, timerService: chainTimerService, ...(monetaryPolicy ? { monetaryPolicy } : {}) }), // timerService → ADR 0032 §F soft-lock expiry
   );
   produceInstance.reset();
   produceInstance.resolve(instance);
-  await E(E(agoricNamesAdmin).lookupAdmin('instance')).update('creatorMarket', instance);
+  // NB: no explicit agoricNamesAdmin.lookupAdmin('instance').update() � the `instance: {produce}`
+  // permit already registers this; a redundant second update() silently kills the rest of this
+  // behavior on this chain (found live 2026-11-30).
+  void agoricNamesAdmin;
   console.log('creatorMarket started + published to agoricNames.instance (the investment-market factory)');
 };
 harden(startCreatorMarket);

@@ -1,0 +1,12 @@
+{
+  "title": "Allow all vbank monitoring accounts",
+  "description": "Set allowed_monitoring_accounts to wildcard so VBANK_BALANCE_UPDATE pushes reach every account (issue #254)",
+  "changes": [
+    {
+      "subspace": "vbank",
+      "key": "allowed_monitoring_accounts",
+      "value": ["*"]
+    }
+  ],
+  "deposit": "1000000ubld"
+}

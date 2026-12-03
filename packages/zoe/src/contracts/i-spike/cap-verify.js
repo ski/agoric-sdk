@@ -75,6 +75,9 @@ export const verifyDeviceAuthChain = (chain, { accountPub, devicePub, now = 0 })
       // attenuation: a device may never be handed rights its granter did not hold
       const pc = parent.claims.can || [];
       if (!Array.isArray(c.can) || !c.can.every((r) => pc.includes(r))) return { ok: false, reason: `device-auth ${i}: rights escalation` };
+      if (parent.claims.exp != null && (c.exp == null || c.exp > parent.claims.exp)) {
+        return { ok: false, reason: `device-auth ${i}: expiry escalation` };
+      }
     }
   }
   const leaf = chain[chain.length - 1];
@@ -129,6 +132,7 @@ export const verifyMintableCap = (cap, { creatorPub, postId, now = 0, revoked, d
   if (c.iss !== c.aud || c.prt !== null) return { ok: false, reason: 'not a self-issued root' }; // self-issued BY THE SIGNER — which may be a device speaking for the creator (checked above)
   if (c.sub !== `edition:${postId}`) return { ok: false, reason: 'wrong subject' };
   if (!Array.isArray(c.can) || !c.can.includes('mintable')) return { ok: false, reason: 'missing mintable right' };
+  if (c.caveats?.noEdition === true) return { ok: false, reason: 'noEdition caveat' };
   if (c.exp != null && c.exp < now) return { ok: false, reason: 'expired' };
   if (revoked && cap.id != null && revoked.has(cap.id)) return { ok: false, reason: 'revoked' };
   return { ok: true };
@@ -169,4 +173,48 @@ export const verifyGroupMandate = (mandate, { members, aePub, now = 0, revoked }
   return { ok: true, signers: [...signers] };
 };
 
-harden(canon); harden(capMsg); harden(verifySig); harden(revokeMsg); harden(verifyInvestableCap); harden(verifyDeviceAuthChain); harden(verifyMintableCap); harden(verifyGroupMandate);
+/**
+ * ADR 0155 — verify a Protocol DAO MonetaryMandateCap in-vat.
+ * Requires an explicit consensus timestamp `now` (never defaults to 0), monotonic `epochSeq`,
+ * bounded `hardEpochMintCap`, valid `burnBp` range, and non-empty `approvedSinks`.
+ */
+export const verifyMonetaryMandateCap = (
+  cap,
+  { charterPub, stewardPub, chainId, minEpochSeq = 0, now, revoked, deviceAuth } = {},
+) => {
+  if (typeof now !== 'number' || !Number.isFinite(now) || now <= 0) {
+    return { ok: false, reason: 'explicit consensus time required' };
+  }
+  if (!cap || !cap.claims || !cap.sig) return { ok: false, reason: 'no mandate cap' };
+  const c = cap.claims;
+  if (!verifySig(c.iss, capMsg(c), cap.sig)) return { ok: false, reason: 'bad signature' };
+  if (charterPub && !speaksForCreator(c.iss, { creatorPub: charterPub, deviceAuth, now }).ok) {
+    return { ok: false, reason: 'not rooted in protocol charter' };
+  }
+  if (stewardPub && c.aud !== stewardPub) return { ok: false, reason: 'steward mismatch' };
+  if (c.sub !== `monetary-policy:${chainId}`) return { ok: false, reason: 'wrong monetary-policy subject' };
+  if (!Array.isArray(c.can) || (!c.can.includes('mint-epoch') && !c.can.includes('set-burn-bp'))) {
+    return { ok: false, reason: 'missing monetary policy right' };
+  }
+  if (c.exp == null || c.exp < now) return { ok: false, reason: 'mandate expired or unbounded' };
+  if (revoked && cap.id != null && revoked.has(cap.id)) return { ok: false, reason: 'mandate revoked' };
+  const cav = c.cav || {};
+  if (typeof cav.epochSeq !== 'number' || cav.epochSeq < minEpochSeq) {
+    return { ok: false, reason: 'stale or missing epochSeq' };
+  }
+  let hardCap = 0n;
+  try { hardCap = BigInt(cav.hardEpochMintCap || '0'); } catch { hardCap = 0n; }
+  if (hardCap <= 0n) return { ok: false, reason: 'hardEpochMintCap must be positive' };
+  if (
+    typeof cav.minBurnBp !== 'number' || typeof cav.maxBurnBp !== 'number' ||
+    cav.minBurnBp < 0 || cav.maxBurnBp > 10000 || cav.minBurnBp > cav.maxBurnBp
+  ) {
+    return { ok: false, reason: 'invalid burnBp range' };
+  }
+  if (!Array.isArray(cav.approvedSinks) || cav.approvedSinks.length === 0) {
+    return { ok: false, reason: 'approvedSinks required' };
+  }
+  return { ok: true, cav };
+};
+
+harden(canon); harden(capMsg); harden(verifySig); harden(revokeMsg); harden(verifyInvestableCap); harden(verifyDeviceAuthChain); harden(verifyMintableCap); harden(verifyGroupMandate); harden(verifyMonetaryMandateCap);

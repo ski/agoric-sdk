@@ -17,18 +17,28 @@ export const startGrantPayment = async (permittedPowers) => {
 
   const istIssuer = await E(agoricNames).lookup('issuer', 'IST');
   const installation = await E(agoricNames).lookup('installation', 'grantPayment');
+  let monetaryPolicy;
+  try {
+    const mpInst = await E(agoricNames).lookup('instance', 'monetaryPolicy');
+    monetaryPolicy = await E(zoe).getPublicFacet(mpInst);
+  } catch {
+    monetaryPolicy = undefined;
+  }
 
   const { instance } = await E(zoe).startInstance(
     installation,
     harden({ Price: istIssuer }),
     harden({}),
-    harden({ namesByAddress }),
+    harden({ namesByAddress, ...(monetaryPolicy ? { monetaryPolicy } : {}) }),
   );
   produceInstance.reset();
   produceInstance.resolve(instance);
 
   // Register in agoricNames.instance so a smart wallet can target it by name.
-  await E(E(agoricNamesAdmin).lookupAdmin('instance')).update('grantPayment', instance);
+  // NB: no explicit agoricNamesAdmin.lookupAdmin('instance').update() — the `instance: {produce}`
+  // permit already registers this; a redundant second update() silently kills the rest of this
+  // behavior on this chain (found live 2026-11-30).
+  void agoricNamesAdmin;
   console.log('grantPayment started + published');
 };
 harden(startGrantPayment);

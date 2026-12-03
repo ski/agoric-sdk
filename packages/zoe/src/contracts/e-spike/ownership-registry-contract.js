@@ -15,9 +15,8 @@
  *
  * privateArgs: { timerService, storageNode, verifier? : { verify(pubB64u, msgBytes, sigB64u) } }
  */
-import { E } from '@endo/far';
-import { M } from '@agoric/store';
-import { provideDurableMapStore, prepareExo } from '@agoric/vat-data';
+import { Far, E } from '@endo/far';
+import { makeScalarBigMapStore } from '@agoric/vat-data';
 import nacl from './tweetnacl.js';
 import { makeOwnershipRegistry } from './ownership-registry.js';
 
@@ -47,7 +46,7 @@ const bytesToB64u = (bytes) => {
   return out;
 };
 
-export const start = async (zcf, privateArgs, baggage) => {
+export const start = async (zcf, privateArgs) => {
   const { verifier, timerService, storageNode } = privateArgs;
   // default: bundled tweetnacl Ed25519 (runs in XS) — passkey-signed (WebCrypto) sigs verify here. Injected
   // verifier overrides (the Node proof). verify throws on malformed input → normalise to false.
@@ -67,12 +66,10 @@ export const start = async (zcf, privateArgs, baggage) => {
   // guardian-set commitment (ADR 0013/0014 privacy Phase 2): tweetnacl SHA-512 → b64url. The contract
   // publishes only this commitment + count + threshold, never the guardian pubkeys.
   const hash = async (bytes) => bytesToB64u(nacl.hash(bytes));
-  // ADR 0074 §20 (#90) — SCALE + UPGRADE-DURABLE: subjects live in a DURABLE big-map store held in `baggage`, so they
-  // (a) page to disk (millions of accounts+feeds never sit in the vat heap) AND (b) survive a contract UPGRADE
-  // (a virtual store survives snapshots but is lost on upgrade). `provideDurableMapStore` is get-or-create: the first
-  // incarnation makes it, an upgraded one re-attaches the SAME store. Adapt its init-vs-set + hardened values to the
-  // registry's plain get/set interface.
-  const subjects = provideDurableMapStore(baggage, 'ownershipSubjects');
+  // ADR 0074 §20 — SCALE: subjects live in a big-map store that PAGES to disk (not the vat heap), so the registry
+  // holds millions of subjects (accounts + feeds) without heap bloat. Adapt its init-vs-set + hardened values to
+  // the registry's plain get/set interface. (Upgrade-durability via baggage is the further step, tracked separately.)
+  const subjects = makeScalarBigMapStore('ownershipSubjects');
   const store = {
     get: (k) => (subjects.has(k) ? subjects.get(k) : undefined),
     set: (k, v) => (subjects.has(k) ? subjects.set(k, harden(v)) : subjects.init(k, harden(v))),
@@ -95,16 +92,7 @@ export const start = async (zcf, privateArgs, baggage) => {
     }
   };
 
-  // ADR 0074 §20 (#90) — the public facet is a DURABLE EXO (not a plain Far), so the reference agoricNames holds
-  // survives a contract upgrade. A permissive guard (any args → any return) — every mutation is signature-gated
-  // INSIDE the registry, so the guard is only the exo's method allowlist. Behavior re-binds to the new incarnation's
-  // `reg` (over the same durable store) on upgrade; the exo identity + the data persist.
-  const anyM = M.call().rest(M.any()).returns(M.any());
-  const RegistryI = M.interface('OwnershipRegistry', {
-    register: anyM, setGuardians: anyM, setProvider: anyM, rotateByOwner: anyM, rotateViaGuardians: anyM,
-    proposeTransfer: anyM, cancelTransfer: anyM, finalizeTransfer: anyM, getState: anyM, makeGovernanceInvitation: anyM,
-  });
-  const publicFacet = prepareExo(baggage, 'OwnershipRegistry', RegistryI, {
+  const publicFacet = Far('OwnershipRegistry', {
     // direct methods — for in-vat callers (and the Zoe proof). Off-chain callers use the invitation below.
     register: (a) => reg.register(a),
     setGuardians: (a) => reg.setGuardians(a),

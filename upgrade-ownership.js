@@ -6,7 +6,7 @@ const getManifestCall = harden([
   "getManifestForUpgrade",
   {
     ownershipRef: {
-      bundleID: "b1-224a21bec077cce76b8a95338ac1bff58b2f29d6f01b2c1a888f97993ad66a00442e30e1acdd723ac4c7d03204b5aa593bfab320737275d58cd788f1defc5d53",
+      bundleID: "b1-f00f56c220546b31da6b0cd27300f493dc1b134b7b04ae8a1e700f67ed72d4bddc9837d1cea75ebabfc53e4cd5f836c415c87028badde9122557f8502c63225a",
     },
   },
 ]);

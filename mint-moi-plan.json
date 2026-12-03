@@ -1,0 +1,12 @@
+{
+  "name": "mint-moi",
+  "script": "mint-moi.js",
+  "permit": "mint-moi-permit.json",
+  "bundles": [
+    {
+      "entrypoint": "@agoric/vats/src/proposals/mint-moi-proposal.js",
+      "bundleID": "b1-05ca5ecd7807623e3af8c13ed6302417cc92aedd838669564d6a546e79ea07d0a55fe44e6898727df5b58ed8c1702e40fecd45cd00274309629740db778340a1",
+      "fileName": "/home/ski/.agoric/cache/b1-05ca5ecd7807623e3af8c13ed6302417cc92aedd838669564d6a546e79ea07d0a55fe44e6898727df5b58ed8c1702e40fecd45cd00274309629740db778340a1.json"
+    }
+  ]
+}

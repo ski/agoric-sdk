@@ -1,0 +1,17 @@
+{
+  "name": "start-monetary-policy",
+  "script": "start-monetary-policy.js",
+  "permit": "start-monetary-policy-permit.json",
+  "bundles": [
+    {
+      "entrypoint": "@agoric/zoe/src/contracts/monetary-policy.js",
+      "bundleID": "b1-67a0f4c9d16942a4ca61a5cede8e3e9730ed497e579c25a580a4114598ccef4e0ee883d48f71543903e1bbd905be3675c2dd26f1fb246ff1b7bea24a60490bf7",
+      "fileName": "/home/moimoi/.agoric/cache/b1-67a0f4c9d16942a4ca61a5cede8e3e9730ed497e579c25a580a4114598ccef4e0ee883d48f71543903e1bbd905be3675c2dd26f1fb246ff1b7bea24a60490bf7.json"
+    },
+    {
+      "entrypoint": "@agoric/vats/src/proposals/start-monetary-policy-proposal.js",
+      "bundleID": "b1-ba052cd689afa12dabd7b70ffb37a86d2825330a068f6c699b2d7cf40b13f52cbb84b8a7e0ca631f28bd4328d509a02aba2fc8e65e94b754585b5f98d0f1847c",
+      "fileName": "/home/moimoi/.agoric/cache/b1-ba052cd689afa12dabd7b70ffb37a86d2825330a068f6c699b2d7cf40b13f52cbb84b8a7e0ca631f28bd4328d509a02aba2fc8e65e94b754585b5f98d0f1847c.json"
+    }
+  ]
+}

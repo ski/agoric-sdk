@@ -1,0 +1,17 @@
+{
+  "name": "start-royalty",
+  "script": "start-royalty.js",
+  "permit": "start-royalty-permit.json",
+  "bundles": [
+    {
+      "entrypoint": "@agoric/zoe/src/contracts/royalty-market.js",
+      "bundleID": "b1-ee1e166f628e33e241cdd68d827abee714e49dd6c6bc857d9bd43307b28c56c23f2137902de1e4ae839839bac98485b483ea26c790f907b04fa02992a10d2212",
+      "fileName": "/home/moimoi/.agoric/cache/b1-ee1e166f628e33e241cdd68d827abee714e49dd6c6bc857d9bd43307b28c56c23f2137902de1e4ae839839bac98485b483ea26c790f907b04fa02992a10d2212.json"
+    },
+    {
+      "entrypoint": "@agoric/vats/src/proposals/start-royalty-proposal.js",
+      "bundleID": "b1-4aecb5a035a77dd3e088bb582fd05541cb593a5c5ab16cd122ded5e94a064417c2297a49fbcaa973b7a18b8ed423aa8a8941b2291829d53c9c570c46e5bae46c",
+      "fileName": "/home/moimoi/.agoric/cache/b1-4aecb5a035a77dd3e088bb582fd05541cb593a5c5ab16cd122ded5e94a064417c2297a49fbcaa973b7a18b8ed423aa8a8941b2291829d53c9c570c46e5bae46c.json"
+    }
+  ]
+}

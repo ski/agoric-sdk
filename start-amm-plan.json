@@ -1,0 +1,17 @@
+{
+  "name": "start-amm",
+  "script": "start-amm.js",
+  "permit": "start-amm-permit.json",
+  "bundles": [
+    {
+      "entrypoint": "@agoric/zoe/src/contracts/i-spike/amm-pool.js",
+      "bundleID": "b1-3668966a2a47488a43bf2a1ad4659d5ea4e5f0b750bcb7228514eb46e72967495f9486a2f89a74ad9e34ad61ba72018bbe746ac9114fe6d24ca8a499bbae6815",
+      "fileName": "/home/moimoi/.agoric/cache/b1-3668966a2a47488a43bf2a1ad4659d5ea4e5f0b750bcb7228514eb46e72967495f9486a2f89a74ad9e34ad61ba72018bbe746ac9114fe6d24ca8a499bbae6815.json"
+    },
+    {
+      "entrypoint": "@agoric/vats/src/proposals/start-amm-proposal.js",
+      "bundleID": "b1-53eccbd6c089b998d0635d61f8d08a0f00352a1cfaf92c7484837221d5c268b9c77ef142cb0667b03944bab97a3da2d767ab0adfcea8f31ad0711e39231cb74a",
+      "fileName": "/home/moimoi/.agoric/cache/b1-53eccbd6c089b998d0635d61f8d08a0f00352a1cfaf92c7484837221d5c268b9c77ef142cb0667b03944bab97a3da2d767ab0adfcea8f31ad0711e39231cb74a.json"
+    }
+  ]
+}

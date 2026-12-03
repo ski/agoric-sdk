@@ -43,8 +43,15 @@ export const makeOwnershipRegistry = ({ verify, publish, hash, store }) => {
   /** @type {{ get(id: string): any, set(id: string, v: any): void }} */
   const accounts = store ?? new Map();
 
+  // #274 Tier 2c — bounded succession history: mirrors src/governance.ts's Succession/supersede exactly (the
+  // pure-logic model this contract is authoritative for). `a.succession` is `undefined` on any account record
+  // created before this upgrade — durable big-map entries are never migrated in place, so every read guards
+  // with `?? []` rather than assuming the field exists.
+  const MAX_SUCCESSION = 16;
+  const supersede = (a, capsCommit) => [...(a.succession ?? []), { pub: a.owner, untilSeq: a.seq + 1, capsCommit: capsCommit ?? null }].slice(-MAX_SUCCESSION);
+
   // in-vat truth (full guardians) — for method return values + in-vat reads (e.g. lending's ownerKeyOf needs owner).
-  const view = (a) => ({ owner: a.owner, guardians: [...a.guardians], threshold: a.threshold, pending: a.pending ? { ...a.pending } : null, provider: a.provider ?? null, seq: a.seq });
+  const view = (a) => ({ owner: a.owner, guardians: [...a.guardians], threshold: a.threshold, pending: a.pending ? { ...a.pending } : null, provider: a.provider ?? null, succession: [...(a.succession ?? [])], seq: a.seq });
 
   // PUBLIC projection (ADR 0013/0014, privacy Phase 2): the guardian PUBKEYS are the recovery graph — a
   // coercion/targeting vector — and are NEVER published to chain storage. The ledger carries only owner + a
@@ -61,6 +68,11 @@ export const makeOwnershipRegistry = ({ verify, publish, hash, store }) => {
     // PUBLIC by design (ADR 0035 §mechanism): the currentProvider pointer is the resolution target — clients
     // resolve a stable identity to the node that serves it now. Unlike guardians, it's meant to be read by all.
     provider: a.provider ?? null,
+    // #274 Tier 2c — PUBLIC, unlike the guardian set: a superseded owner key was ITSELF the public `owner`
+    // while current, so revealing it later leaks nothing new. Any reader (not just the account holder) needs
+    // this to verify old content: `authorityOf` (src/governance.ts) checks a presented chain's root issuer
+    // against this array off-chain, re-hashing the caller-supplied cap-id set against `capsCommit` here.
+    succession: (a.succession ?? []).map((s) => ({ ...s })),
     seq: a.seq,
   });
   // await publishing so a method only reports success once its (redacted) state is committed to the projection
@@ -84,7 +96,7 @@ export const makeOwnershipRegistry = ({ verify, publish, hash, store }) => {
       const existing = get(accountId);
       if (existing) return existing.owner === ownerPub ? { ok: true, already: true, state: view(existing) } : err('already registered');
       if (!(await sigOk(ownerPub, accountId, 0, 'register', { ownerPub }, sig))) return err('bad signature');
-      const a = { owner: ownerPub, guardians: [], threshold: 0, pending: null, provider: null, seq: 1 };
+      const a = { owner: ownerPub, guardians: [], threshold: 0, pending: null, provider: null, succession: [], seq: 1 };
       await save(accountId, a);
       return ok(a);
     },
@@ -115,12 +127,17 @@ export const makeOwnershipRegistry = ({ verify, publish, hash, store }) => {
       return ok(u);
     },
 
-    /** Owner-initiated key rotation (routine hygiene). */
-    async rotateByOwner({ accountId, newOwner, by, sig }) {
+    /** Owner-initiated key rotation (routine hygiene). #274 Tier 2c — `capsCommit` (optional, default null)
+     *  is SIGNED (part of the op's canon), so a submitter relaying this on the owner's behalf cannot forge or
+     *  alter what the outgoing key is grandfathered for. `null` grandfathers nothing — the honest default
+     *  while nothing in this codebase yet enumerates "the caps this key has issued" to hash (see
+     *  src/governance.ts's rotateByOwner for the full rationale; this mirrors it exactly). */
+    async rotateByOwner({ accountId, newOwner, by, sig, capsCommit }) {
       const a = get(accountId); if (!a) return err('no such account');
       if (by !== a.owner) return err('only the owner may rotate');
-      if (!(await sigOk(by, accountId, a.seq, 'rotateByOwner', { newOwner }, sig))) return err('bad signature');
-      const u = { ...a, owner: newOwner, seq: a.seq + 1 };
+      const cc = capsCommit ?? null;
+      if (!(await sigOk(by, accountId, a.seq, 'rotateByOwner', { newOwner, capsCommit: cc }, sig))) return err('bad signature');
+      const u = { ...a, owner: newOwner, succession: supersede(a, cc), seq: a.seq + 1 };
       await save(accountId, u);
       return ok(u);
     },
@@ -135,7 +152,9 @@ export const makeOwnershipRegistry = ({ verify, publish, hash, store }) => {
         if (a.guardians.includes(pub) && (await sigOk(pub, accountId, a.seq, 'rotateViaGuardians', { newOwner }, sig))) valid.add(pub);
       }
       if (valid.size < a.threshold) return err(`need ${a.threshold} guardian approvals, got ${valid.size}`);
-      const u = { ...a, owner: newOwner, pending: null, seq: a.seq + 1 };
+      // #274 Tier 2c — the theft/loss path: grandfathers NOTHING (capsCommit: null), by construction — see
+      // src/governance.ts's rotateViaGuardians for the full rationale; this mirrors it exactly.
+      const u = { ...a, owner: newOwner, pending: null, succession: supersede(a, null), seq: a.seq + 1 };
       await save(accountId, u);
       return ok(u);
     },
@@ -170,7 +189,9 @@ export const makeOwnershipRegistry = ({ verify, publish, hash, store }) => {
       const a = get(accountId); if (!a) return err('no such account');
       if (!a.pending) return err('no pending transfer');
       if (now < a.pending.finalizeAt) return err('timelock has not elapsed');
-      const u = { ...a, owner: a.pending.to, pending: null, seq: a.seq + 1 };
+      // #274 Tier 2c — a SALE: the seller's key must not keep speaking for what they sold. Never grandfathered
+      // — see src/governance.ts's finalizeTransfer for the full rationale; this mirrors it exactly.
+      const u = { ...a, owner: a.pending.to, pending: null, succession: supersede(a, null), seq: a.seq + 1 };
       await save(accountId, u);
       return ok(u);
     },

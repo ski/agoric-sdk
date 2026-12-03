@@ -22,17 +22,24 @@ export const startEditionMarket = async (permittedPowers, config) => {
   const installation = await E(agoricNames).lookup('installation', 'editionMarket');
   const storageNode = await E(chainStorage).makeChildNode('moimoiEdition');
   const istIssuer = await E(agoricNames).lookup('issuer', 'IST');
+  let monetaryPolicy;
+  try {
+    const mpInst = await E(agoricNames).lookup('instance', 'monetaryPolicy');
+    monetaryPolicy = await E(zoe).getPublicFacet(mpInst);
+  } catch { monetaryPolicy = undefined; }
 
   const { instance, publicFacet } = await E(zoe).startInstance(
     installation,
     harden({ Capital: istIssuer }), // mint/buyback/income move offer-safely INSIDE Zoe
     harden({}),
-    harden({ namesByAddress, storageNode, agoricNames }), // agoricNames → the mint can resolve creatorMarket to auto-route the creator's cut into her reserve (ADR 0031 §4)
+    harden({ namesByAddress, storageNode, agoricNames, ...(monetaryPolicy ? { monetaryPolicy } : {}) }), // agoricNames → the mint can resolve creatorMarket to auto-route the creator's cut into her reserve (ADR 0031 §4)
   );
   produceInstance.reset();
   produceInstance.resolve(instance);
-  await E(E(agoricNamesAdmin).lookupAdmin('instance')).update('editionMarket', instance);
-
+  // NB: no explicit agoricNamesAdmin.lookupAdmin('instance').update() � the `instance: {produce}`
+  // permit already registers this; a redundant second update() silently kills the rest of this
+  // behavior on this chain (found live 2026-11-30).
+  void agoricNamesAdmin;
   // publish the Edition issuer + brand so the worker/client can resolve the brand board id for the mint `want`.
   const editionIssuer = await E(publicFacet).editionIssuer();
   const editionBrand = await E(publicFacet).editionBrand();

@@ -6,12 +6,12 @@
     {
       "entrypoint": "@agoric/zoe/src/contracts/i-spike/feed-market.js",
       "bundleID": "b1-4d4d3746f8ed539abc2e6cb3bf6451a655a0e4eba29fad7a6188e9595bcb39f8168a2b2bfc3ab4afda8f7a7f89643377c1c5c954d5be2a3b26cbca74735396e2",
-      "fileName": "/home/ski/.agoric/cache/b1-4d4d3746f8ed539abc2e6cb3bf6451a655a0e4eba29fad7a6188e9595bcb39f8168a2b2bfc3ab4afda8f7a7f89643377c1c5c954d5be2a3b26cbca74735396e2.json"
+      "fileName": "/home/moimoi/.agoric/cache/b1-4d4d3746f8ed539abc2e6cb3bf6451a655a0e4eba29fad7a6188e9595bcb39f8168a2b2bfc3ab4afda8f7a7f89643377c1c5c954d5be2a3b26cbca74735396e2.json"
     },
     {
       "entrypoint": "@agoric/vats/src/proposals/start-feedmarket-proposal.js",
-      "bundleID": "b1-2d370baa01b6497642b3c01a27fd256c3f9388ae92e85ba53d6ab5c277a45728d093e3a903eb9a8ae12464970b3a4004ce877bee0e2e30b9eadbf270925e942b",
-      "fileName": "/home/ski/.agoric/cache/b1-2d370baa01b6497642b3c01a27fd256c3f9388ae92e85ba53d6ab5c277a45728d093e3a903eb9a8ae12464970b3a4004ce877bee0e2e30b9eadbf270925e942b.json"
+      "bundleID": "b1-1466c22323d47cd16fb2f74f2c2b7dad0356ee1b1d659a8870f2327e34d2310b7a5a9ffbc038d27d4755f317d56c00a2397f048cae867d8f7e320b34f6b7fbe7",
+      "fileName": "/home/moimoi/.agoric/cache/b1-1466c22323d47cd16fb2f74f2c2b7dad0356ee1b1d659a8870f2327e34d2310b7a5a9ffbc038d27d4755f317d56c00a2397f048cae867d8f7e320b34f6b7fbe7.json"
     }
   ]
 }

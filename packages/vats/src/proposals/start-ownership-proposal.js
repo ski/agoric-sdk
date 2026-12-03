@@ -36,7 +36,11 @@ export const startOwnershipRegistry = async (permittedPowers, config) => {
   // contract (E(adminFacet).upgradeContract) and prove the durable subjects survive the reincarnation.
   produceKit.reset();
   produceKit.resolve(harden({ instance, adminFacet }));
-  await E(E(agoricNamesAdmin).lookupAdmin('instance')).update('ownershipRegistry', instance);
+  // NB: no explicit agoricNamesAdmin.lookupAdmin('instance').update() here — the `instance: {produce}`
+  // permit above already registers this into agoricNames when produceInstance.resolve() runs. A redundant
+  // second update() to the same NameAdmin silently rejects on this chain and kills the rest of this
+  // behavior before it reaches its console.log — found live 2026-11-30, see ADR 0165 follow-up.
+  void agoricNamesAdmin;
 
   if (demo) {
     const pf = await E(zoe).getPublicFacet(instance);

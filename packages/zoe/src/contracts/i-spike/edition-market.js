@@ -29,7 +29,7 @@ import { verifyMintableCap, verifySig, revokeMsg } from './cap-verify.js';
 
 export const start = async (zcf, privateArgs) => {
   const { Capital: istBrand } = zcf.getTerms().brands;
-  const { namesByAddress, storageNode, agoricNames } = privateArgs;
+  const { namesByAddress, storageNode, agoricNames, monetaryPolicy } = privateArgs;
   const depositFacetFor = (a) => E(namesByAddress).lookup(a, 'depositFacet');
   const ist = (v) => AmountMath.make(istBrand, v);
   const zoe = zcf.getZoeService();
@@ -108,7 +108,7 @@ export const start = async (zcf, privateArgs) => {
     // literal string `UNPUBLISHED`, so the paid/unpaid/stranded report the mint returns is invisible to every caller
     // by construction. The contract's own projection is the channel that works, and it is already how supply/NAV are
     // read. Carried on `p` so a later publish (a buyback, a close) does not erase the last known payout.
-    try { const c = await E(await postsNodeP).makeChildNode(safe(postId)); await E(c).setValue(JSON.stringify({ postId, supply: String(p.supply), reserve: String(reserveValue(p)), navMicro: String(navMicro(p)), nextPrice: String(nextPrice(p)), p0: String(p.P0), k: String(p.K), reserveBp: String(p.RBP), open: (() => { try { checkOpen(p, postId); return true; } catch { return false; } })(), lastPayout: p.lastPayout ?? null })); } catch { /* projection best-effort */ }
+    try { const c = await E(await postsNodeP).makeChildNode(safe(postId)); await E(c).setValue(JSON.stringify({ postId, supply: String(p.supply), maxSupply: p.maxSupply !== null ? String(p.maxSupply) : null, reserve: String(reserveValue(p)), navMicro: String(navMicro(p)), nextPrice: String(nextPrice(p)), p0: String(p.P0), k: String(p.K), reserveBp: String(p.RBP), open: (() => { try { checkOpen(p, postId); return true; } catch { return false; } })(), lastPayout: p.lastPayout ?? null })); } catch { /* projection best-effort */ }
   };
 
   const fail = (seat, err) => { if (!seat.hasExited()) seat.exit(err); return harden({ ok: false, reason: String((err && err.message) || err) }); };
@@ -132,9 +132,11 @@ export const start = async (zcf, privateArgs) => {
     const { postId } = spec;
     if (!postId) throw Error('postId required');
     if (posts.has(postId)) throw Error('edition exists');
+    const maxSupply = spec.maxSupply != null ? BigInt(spec.maxSupply) : null;
+    if (maxSupply !== null && maxSupply <= 0n) throw Error('maxSupply must be > 0');
     const { zcfSeat: reserve } = zcf.makeEmptySeatKit();
     const p = {
-      reserve, supply: 0n, revoked: new Set(),
+      reserve, supply: 0n, maxSupply, revoked: new Set(),
       P0: BigInt(spec.p0), K: BigInt(spec.k), RBP: BigInt(spec.reserveBp),
       lineage: spec.lineage || [], lineageBps: (spec.lineage || []).map((l) => BigInt(l.bp)),
       creatorAddress: spec.creatorAddress, creatorPub: spec.creatorPub, mintableCap: spec.mintableCap,
@@ -164,7 +166,7 @@ export const start = async (zcf, privateArgs) => {
       openEdition,
       editionIssuer: () => editionIssuer,
       editionBrand: () => editionBrand,
-      getState: (id) => { const p = get(id); return harden({ postId: id, supply: p.supply, reserve: reserveValue(p), navMicro: navMicro(p), nextPrice: nextPrice(p), p0: p.P0, k: p.K, reserveBp: p.RBP }); },
+      getState: (id) => { const p = get(id); return harden({ postId: id, supply: p.supply, maxSupply: p.maxSupply, reserve: reserveValue(p), navMicro: navMicro(p), nextPrice: nextPrice(p), p0: p.P0, k: p.K, reserveBp: p.RBP }); },
       quote: (id, count) => { const p = get(id); return costOf(reserveValue(p), p.supply, BigInt(count), params(p)); },
       navMicro: (id) => navMicro(get(id)),
       isOpen: (id) => { try { checkOpen(get(id), id); return true; } catch { return false; } },
@@ -177,6 +179,9 @@ export const start = async (zcf, privateArgs) => {
           const p = get(postId); checkOpen(p, postId);
           const count = BigInt((offerArgs && offerArgs.count) || 0);
           if (count <= 0n) throw Error('offerArgs.count > 0 required');
+          if (p.maxSupply !== null && p.supply + count > p.maxSupply) {
+            throw Error(`${REFUSED}edition sold out (${p.supply}/${p.maxSupply} minted)`);
+          }
           const cost = costOf(reserveValue(p), p.supply, count, params(p));
           const { toReserve, toLineage, toCreator } = splitOf(cost, p.RBP, p.lineageBps);
           /**
@@ -245,6 +250,18 @@ export const start = async (zcf, privateArgs) => {
           const paid = [];
           const unpaid = [];
           const note = (address, value, why) => unpaid.push({ address, value, why: String(why || 'deposit failed').slice(0, 120) });
+          if (monetaryPolicy) {
+            try {
+              const payoutAlloc = payout.getCurrentAllocation().Capital;
+              const payoutVal = payoutAlloc ? BigInt(payoutAlloc.value || 0n) : 0n;
+              const minBurn = BigInt(await E(monetaryPolicy).requiredBurn(payoutVal));
+              if (minBurn > 0n && minBurn <= payoutVal) {
+                const burnPay = await withdrawFromSeat(zcf, payout, harden({ Capital: ist(minBurn) }));
+                await E(monetaryPolicy).burnPayment(burnPay.Capital);
+                paid.push({ address: 'monetaryPolicy-burn', value: minBurn, via: 'burn' });
+              }
+            } catch (e) { note('monetaryPolicy-burn', 0n, e); }
+          }
           if (toCreator > 0n) {
             let routed = false;
             let routeErr;

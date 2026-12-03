@@ -1,0 +1,11 @@
+{
+  "name": "@moimoi/ubi-pool",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "dependencies": {
+    "@agoric/ertp": "*",
+    "@endo/far": "*",
+    "@endo/patterns": "*"
+  }
+}

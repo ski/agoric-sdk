@@ -5,13 +5,13 @@
   "bundles": [
     {
       "entrypoint": "@agoric/zoe/src/contracts/grant-payment.js",
-      "bundleID": "b1-feb5276dd721ee72921cf619ccd2f2e87e52ca94f04ac19cf1580161d248e69b3b8eceda2c481a9fee490bd1b0a92878686f91fd0cc829b2d6a932a8788abfbd",
-      "fileName": "/home/ski/.agoric/cache/b1-feb5276dd721ee72921cf619ccd2f2e87e52ca94f04ac19cf1580161d248e69b3b8eceda2c481a9fee490bd1b0a92878686f91fd0cc829b2d6a932a8788abfbd.json"
+      "bundleID": "b1-19d9fa032f449f38e09da0ad781b66ab74f2491bbb3b09753e8798fa66012a93de74c80cfc758bb2740ad2a81c11b403da60ca9d7e1495b5af352b85ddc0e020",
+      "fileName": "/home/moimoi/.agoric/cache/b1-19d9fa032f449f38e09da0ad781b66ab74f2491bbb3b09753e8798fa66012a93de74c80cfc758bb2740ad2a81c11b403da60ca9d7e1495b5af352b85ddc0e020.json"
     },
     {
       "entrypoint": "@agoric/vats/src/proposals/start-grant-payment-proposal.js",
-      "bundleID": "b1-127f9661eed8f1829a63c52b8dcbdeb77421b4c8e8b6fb18f7dc083d87994a79da0c64f359ce466ce574e0e23cdc7f0674500be6968071ea162fc9323614651c",
-      "fileName": "/home/ski/.agoric/cache/b1-127f9661eed8f1829a63c52b8dcbdeb77421b4c8e8b6fb18f7dc083d87994a79da0c64f359ce466ce574e0e23cdc7f0674500be6968071ea162fc9323614651c.json"
+      "bundleID": "b1-1ff1074c44b29092e5126dfc34b803291a238243992261a0883e50b3af699f704c5e4b948d7ca8ec0c5a4d29bf00abb42c02693303368374384527d4b894fbdf",
+      "fileName": "/home/moimoi/.agoric/cache/b1-1ff1074c44b29092e5126dfc34b803291a238243992261a0883e50b3af699f704c5e4b948d7ca8ec0c5a4d29bf00abb42c02693303368374384527d4b894fbdf.json"
     }
   ]
 }

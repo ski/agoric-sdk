@@ -32,7 +32,10 @@ export const startFeedMarket = async (permittedPowers, config) => {
   );
   produceInstance.reset();
   produceInstance.resolve(instance);
-  await E(E(agoricNamesAdmin).lookupAdmin('instance')).update('feedMarket', instance);
+  // NB: no explicit agoricNamesAdmin.lookupAdmin('instance').update() — the `instance: {produce}`
+  // permit already registers this; a redundant second update() silently kills the rest of this
+  // behavior on this chain (found live 2026-11-30).
+  void agoricNamesAdmin;
   console.log('feedMarket started + published to agoricNames.instance');
 };
 harden(startFeedMarket);

@@ -1,0 +1,13 @@
+{
+  "consume": {
+    "zoe": true,
+    "agoricNames": true,
+    "board": true,
+    "chainStorage": true,
+    "chainTimerService": true,
+    "namesByAddress": true
+  },
+  "produce": {
+    "adPoolKit": true
+  }
+}

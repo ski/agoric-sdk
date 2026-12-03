@@ -35,7 +35,7 @@ const b64uToBytes = (s) => {
 };
 
 export const start = async (zcf, privateArgs) => {
-  const { verifier, ownership, timerService, storageNode, namesByAddress, lenderPayoutAddress } = privateArgs;
+  const { verifier, ownership, timerService, storageNode, namesByAddress, lenderPayoutAddress, monetaryPolicy } = privateArgs;
   const verify = verifier
     ? (pub, msg, sig) => E(verifier).verify(pub, msg, sig)
     : (pub, msg, sig) => { try { return nacl.sign.detached.verify(msg, b64uToBytes(sig), b64uToBytes(pub)); } catch { return false; } };
@@ -150,12 +150,24 @@ export const start = async (zcf, privateArgs) => {
             atomicRearrange(zcf, harden([[seat, pool, { Price: price }, { Pool: price }]]));
             seat.exit();
           } else {
-            // RESALE — the SELLING holder is paid directly (peer-to-peer secondary sale).
+            // RESALE — the SELLING holder is paid directly (peer-to-peer secondary sale), minus optional monetaryPolicy burn.
             const { zcfSeat: proceeds } = zcf.makeEmptySeatKit();
             atomicRearrange(zcf, harden([[seat, proceeds, { Price: price }]]));
             seat.exit();
-            const pmt = await withdrawFromSeat(zcf, proceeds, harden({ Price: price }));
-            await E(depositFacetFor(a.sellerAddress)).receive(pmt.Price);
+            const gross = BigInt(a.price);
+            let net = gross;
+            if (monetaryPolicy) {
+              const minBurn = BigInt(await E(monetaryPolicy).requiredBurn(gross));
+              if (minBurn > 0n && minBurn < gross) {
+                const burnPmt = await withdrawFromSeat(zcf, proceeds, harden({ Price: ist(minBurn) }));
+                await E(monetaryPolicy).burnPayment(burnPmt.Price);
+                net = gross - minBurn;
+              }
+            }
+            if (net > 0n) {
+              const pmt = await withdrawFromSeat(zcf, proceeds, harden({ Price: ist(net) }));
+              await E(depositFacetFor(a.sellerAddress)).receive(pmt.Price);
+            }
             proceeds.exit();
           }
           return harden({ ...r, paid: a.price, seller: a.sellerAddress });

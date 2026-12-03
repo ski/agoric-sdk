@@ -20,7 +20,7 @@ const te = new TextEncoder();
 
 export const start = async (zcf, privateArgs) => {
   const { Capital: istBrand } = zcf.getTerms().brands;
-  const { namesByAddress, storageNode, timerService } = privateArgs; // storageNode optional (vstorage root); timerService → §F soft-lock expiry
+  const { namesByAddress, storageNode, timerService, monetaryPolicy } = privateArgs; // storageNode optional (vstorage root); timerService → §F soft-lock expiry
   // ADR 0032 §F soft-lock — the chain timestamp (deterministic; same pattern as lending-contract). Absent timer
   // (older deploy) ⇒ 0, which disables time-based locking (doClaimListing refuses). Native unit = seconds on-chain.
   const nowT = async () => { if (!timerService) return 0; const t = await E(timerService).getCurrentTimestamp(); return Number(t && typeof t === 'object' ? t.absValue : t); };
@@ -386,13 +386,21 @@ export const start = async (zcf, privateArgs) => {
           if (lk && lk.by !== buyer && lk.exp > (await nowT())) throw Error('listing is reserved by another buyer — try again shortly');
           const paid = seat.getProposal().give.Capital.value;
           if (paid < BigInt(minPrice)) throw Error('price below the seller minimum');
+          const minBurn = monetaryPolicy ? BigInt(await E(monetaryPolicy).requiredBurn(paid)) : 0n;
+          const afterBurn = minBurn > 0n && minBurn < paid ? paid - minBurn : paid;
           // secondary royalty: a cut of the price to creator + lineage; the rest to the seller. RBP 0 ⇒ NO reserve cut.
-          const royalty = (paid * SECONDARY_ROYALTY_BP) / 10000n;
+          const royalty = (afterBurn * SECONDARY_ROYALTY_BP) / 10000n;
           const { toLineage, toCreator } = splitOf(royalty, 0n, m.lineageBps);
-          const toSeller = paid - royalty;
+          const toSeller = afterBurn - royalty;
           const { zcfSeat: payout } = zcf.makeEmptySeatKit();
           atomicRearrange(zcf, harden([[seat, payout, { Capital: ist(paid) }]])); // escrow the whole price; reserve untouched
           seat.exit();
+          if (monetaryPolicy && minBurn > 0n && minBurn < paid) {
+            try {
+              const burnP = await withdrawFromSeat(zcf, payout, harden({ Capital: ist(minBurn) }));
+              await E(monetaryPolicy).burnPayment(burnP.Capital);
+            } catch { /* burn failure leaves cut in payout */ }
+          }
           debit(m, seller, q); credit(m, buyer, q); usedNonces.add(nonce);
           m.listings.delete(nonce); m.locks.delete(nonce); // drop the filled listing + its soft-lock from the projection (no-op for off-board bearer fills)
           void publish(id, m); void publishListings(id, m);

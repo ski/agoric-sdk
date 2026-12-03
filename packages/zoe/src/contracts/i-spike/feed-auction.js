@@ -31,7 +31,7 @@ const b64uToBytes = (s) => { let bits = 0, val = 0; const out = []; for (const c
 
 export const start = async (zcf, privateArgs) => {
   const { Capital: istBrand } = zcf.getTerms().brands;
-  const { namesByAddress, storageNode, timerService, verifier } = privateArgs;
+  const { namesByAddress, storageNode, timerService, verifier, monetaryPolicy } = privateArgs;
   const ist = (v) => AmountMath.make(istBrand, v);
   const depositFacetFor = (a) => E(namesByAddress).lookup(a, 'depositFacet');
   const verify = verifier
@@ -101,8 +101,18 @@ export const start = async (zcf, privateArgs) => {
           if (op.op === 'settleAuction') {
             const r = await core.settleAuction({ feedId: op.feedId, now: await nowMs() });
             if (r.ok && r.sold) {
+              const gross = BigInt(r.price);
+              let netPayout = gross;
+              if (monetaryPolicy) {
+                const minBurn = BigInt(await E(monetaryPolicy).requiredBurn(gross));
+                if (minBurn > 0n && minBurn < gross) {
+                  const burnPay = await withdrawFromSeat(zcf, escrowOf(op.feedId), harden({ Capital: ist(minBurn) }));
+                  await E(monetaryPolicy).burnPayment(burnPay.Capital);
+                  netPayout = gross - minBurn;
+                }
+              }
               const sellerAddr = addrs.get(op.feedId)?.seller;
-              if (sellerAddr) { try { const pay = await withdrawFromSeat(zcf, escrowOf(op.feedId), harden({ Capital: ist(BigInt(r.price)) })); await E(depositFacetFor(sellerAddr)).receive(pay.Capital); } catch { /* seller unprovisioned — proceeds stay in escrow */ } }
+              if (sellerAddr && netPayout > 0n) { try { const pay = await withdrawFromSeat(zcf, escrowOf(op.feedId), harden({ Capital: ist(netPayout) })); await E(depositFacetFor(sellerAddr)).receive(pay.Capital); } catch { /* seller unprovisioned — proceeds stay in escrow */ } }
             }
             return harden(r);
           }
