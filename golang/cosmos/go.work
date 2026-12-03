@@ -1,5 +1,8 @@
 go 1.25.7
 
+// Keep in sync with go.mod for workspace builds. Hosts still need a patched kernel.
+godebug multipathtcp=0
+
 use .
 
 // Agoric-forked Interchain Stack replacements:
@@ -37,3 +40,8 @@ replace (
 )
 
 replace github.com/gogo/protobuf => github.com/regen-network/protobuf v1.3.3-alpha.regen.1
+
+// Sonic v1.15.2 includes Go 1.26 map-runtime fixes (AGO-1769).
+replace github.com/bytedance/sonic => github.com/bytedance/sonic v1.15.2
+
+replace github.com/bytedance/sonic/loader => github.com/bytedance/sonic/loader v0.5.1

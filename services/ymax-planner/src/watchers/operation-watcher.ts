@@ -22,11 +22,13 @@ import type { WatcherResult } from '../pending-tx-manager.ts';
 import {
   extractPayloadHash,
   extractPaddedTxId,
+  extractExecuteSourceAddress,
   fetchReceiptWithRetry,
   handleTxRevert,
   handleOperationFailure,
   FAILED_TX_SCOPE,
   DEFAULT_RETRY_OPTIONS,
+  WatcherTransportError,
   type AlchemySubscriptionMessage,
   type RetryOptions,
 } from './watcher-utils.ts';
@@ -70,8 +72,13 @@ export const padTxId = (txId: string, sourceAddress: string): string => {
 
 /**
  * Check whether a transaction's calldata matches the expected padded txId
- * or payloadHash. Resilient to contract bugs that may not correctly pad the
- * txId — returns true if either identifier matches, and warns if they disagree.
+ * or payloadHash, and that it was sent by the expected source address.
+ * Resilient to contract bugs that may not correctly pad the txId — returns true
+ * if either identifier matches, and warns if they disagree.
+ *
+ * The router is shared by all portfolios, so identifier agreement alone does not
+ * prove the transaction belongs to this pending tx: the GMP `sourceAddress` must
+ * also name the LCA that sent the message (cf. watchGmp).
  */
 const matchesTxPayload = (
   txData: string,
@@ -80,7 +87,16 @@ const matchesTxPayload = (
   log: (...args: unknown[]) => void,
   txHash: string,
   txId: string,
+  expectedSourceAddress: string,
 ): boolean => {
+  const gmpSourceAddress = extractExecuteSourceAddress(txData);
+  if (gmpSourceAddress !== expectedSourceAddress) {
+    log(
+      `⚠️  IGNORED: txHash=${txHash} sourceAddress mismatch: expected ${expectedSourceAddress}, got ${gmpSourceAddress}`,
+    );
+    return false;
+  }
+
   const extractedTxId = extractPaddedTxId(txData);
   const txIdMatches = extractedTxId === paddedTxId;
 
@@ -119,6 +135,7 @@ const parseOperationResultLog = (
   abiCoder: AbiCoder = new AbiCoder(),
 ): {
   idHash: string;
+  sourceAddressHash: string;
   txId: string;
   allegedRemoteAccount: string;
   instructionSelector: string;
@@ -130,6 +147,7 @@ const parseOperationResultLog = (
   }
 
   const idHash = log.topics[1];
+  const sourceAddressHash = log.topics[2];
   const allegedRemoteAccount = log.topics[3];
   const [txIdPadded, instructionSelector, success, reason] = abiCoder.decode(
     ['string', 'bytes4', 'bool', 'bytes'],
@@ -138,6 +156,7 @@ const parseOperationResultLog = (
 
   return {
     idHash,
+    sourceAddressHash,
     txId: txIdPadded.replace(/\0+$/, ''),
     allegedRemoteAccount,
     instructionSelector,
@@ -169,39 +188,36 @@ export const watchOperationResult = ({
     retryOptions?: RetryOptions;
   }): Promise<WatcherResult> => {
   return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      resolve({ settled: false });
-      return;
-    }
+    if (signal?.aborted) return resolve({ settled: false });
 
     // The txId must be padded to match sourceAddress length
     const paddedTxId = padTxId(txId, sourceAddress);
     const expectedIdHash = id(paddedTxId);
+    // For indexed strings, Solidity stores keccak256(string) in the topic.
+    const expectedSourceAddressHash = id(sourceAddress);
 
     log(
       `Watching for OperationResult on router ${routerAddress} with id: ${txId}`,
     );
 
-    let done = false;
-    let timeoutId: NodeJS.Timeout;
-    let subId: string | null = null;
-    const cleanups: (() => void)[] = [];
-
     const ws = provider.websocket as WebSocket;
+    let done = false;
+    let subId: string | null = null;
+    const cleanups: (() => unknown)[] = [];
+    const doCleanup = async () => {
+      // Invoke all cleanups synchronously but report errors asynchronously.
+      for (const cleanup of cleanups) {
+        const result = (async () => cleanup())();
+        void result.catch(err => log('Error during cleanup:', err));
+      }
+    };
 
-    const finish = (result: WatcherResult) => {
+    const finish = (res: WatcherResult) => {
       if (done) return;
       done = true;
 
-      if (timeoutId) clearTimeout(timeoutId);
-      resolve(result);
-
-      if (subId) {
-        void provider
-          .send('eth_unsubscribe', [subId])
-          .catch(e => log('Failed to unsubscribe:', e));
-      }
-      for (const cleanup of cleanups) cleanup();
+      resolve(res);
+      void doCleanup();
     };
 
     /**
@@ -214,36 +230,30 @@ export const watchOperationResult = ({
       if (done) return;
       done = true;
 
-      if (timeoutId) clearTimeout(timeoutId);
-
       reject(err);
-      if (subId) {
-        void provider
-          .send('eth_unsubscribe', [subId])
-          .catch(error =>
-            log('Failed to unsubscribe during error cleanup:', error),
-          );
-      }
-      for (const cleanup of cleanups) cleanup();
+      void doCleanup();
     };
 
     const onWsError = (e: any) => {
       const errorMsg = e?.message || String(e);
-      log(
-        `WebSocket error during OperationResult watch for txId=${txId}: ${errorMsg}`,
+      log(`WebSocket error during OperationResult watch: ${errorMsg}`);
+      fail(
+        new WatcherTransportError(`WebSocket connection error: ${errorMsg}`, {
+          cause: e,
+        }),
       );
-      fail(new Error(`WebSocket connection error: ${errorMsg}`));
     };
 
     const onWsClose = (code?: number, reason?: any) => {
-      if (!done) {
-        log(
-          `WebSocket closed during OperationResult watch for txId=${txId} (code=${code}, reason=${reason})`,
-        );
-        fail(
-          new Error(`WebSocket closed unexpectedly: ${reason} (code=${code})`),
-        );
-      }
+      if (done) return;
+      log(
+        `WebSocket closed during OperationResult watch (code=${code}, reason=${reason})`,
+      );
+      fail(
+        new WatcherTransportError(
+          `WebSocket closed unexpectedly: ${reason} (code=${code})`,
+        ),
+      );
     };
 
     ws.on('error', onWsError);
@@ -259,36 +269,46 @@ export const watchOperationResult = ({
     }
 
     const messageHandler = async (data: any) => {
-      await null;
       if (done) return;
 
+      await null;
       try {
         const msg = tryJsonParse(
           data.toString(),
           'alchemy_minedTransactions subscription response',
         ) as AlchemySubscriptionMessage;
-
         if (msg.method !== 'eth_subscription') return;
 
-        const tx = msg.params?.result?.transaction;
-        const removed = msg.params?.result?.removed;
-        if (!tx) return;
-
-        if (removed === true) {
-          log(
-            `⚠️  REORG: txId=${txId} txHash=${tx.hash} was removed from chain - ignoring`,
-          );
+        const { result } = msg.params ?? {};
+        const { transaction: tx, removed } = result ?? {};
+        if (!tx) {
+          log(`Subscription message missing transaction data`, result);
+          return;
+        }
+        if (removed) {
+          log(`⚠️  REORG: txHash=${tx.hash} was removed from chain - ignoring`);
           return;
         }
 
-        const txHash = tx.hash;
-        const txData = tx.input;
-        if (!txHash || !txData) return;
+        const { hash: txHash, input: txData } = tx;
+        if (!txHash || !txData) {
+          log(`Subscription message missing txHash or input data`);
+          return;
+        }
 
         if (
-          !matchesTxPayload(txData, paddedTxId, payloadHash, log, txHash, txId)
-        )
+          !matchesTxPayload(
+            txData,
+            paddedTxId,
+            payloadHash,
+            log,
+            txHash,
+            txId,
+            sourceAddress,
+          )
+        ) {
           return;
+        }
 
         const receipt = await fetchReceiptWithRetry(
           provider,
@@ -298,69 +318,71 @@ export const watchOperationResult = ({
           setTimeout,
         );
         if (!receipt) {
-          log(`Transaction ${txHash} not confirmed after waiting`);
+          log(`txHash=${txHash} not confirmed after waiting`);
           return;
         }
 
-        // Check for OperationResult event in receipt
-        const operationResultLog = receipt.logs.find(
-          (l: any) =>
+        // Check for OperationResult event in receipt. The txId hash alone does
+        // not identify our transaction on a router shared by all portfolios, so
+        // the event must also come from the expected source address.
+        const matchingLog = receipt.logs.find(
+          l =>
             l.topics?.[0] === OPERATION_RESULT_SIGNATURE &&
-            l.topics?.[1] === expectedIdHash,
+            l.topics?.[1] === expectedIdHash &&
+            l.topics?.[2] === expectedSourceAddressHash,
         );
-
-        if (operationResultLog) {
-          const { success } = parseOperationResultLog(operationResultLog);
+        if (matchingLog) {
+          const { success } = parseOperationResultLog(matchingLog);
 
           if (success) {
-            log(`✅ SUCCESS: expectedId=${txId} txHash=${txHash}`);
+            log(`✅ SUCCESS: txHash=${txHash}`);
             return finish({ settled: true, txHash, success: true });
           }
 
           // Event-level failure: wait for confirmations before declaring failure
-          const filter: Filter = {
+          const logFilter: Filter = {
             address: routerAddress,
-            topics: [OPERATION_RESULT_SIGNATURE, expectedIdHash],
+            topics: [
+              OPERATION_RESULT_SIGNATURE,
+              expectedIdHash,
+              expectedSourceAddressHash,
+            ],
           };
-          const result = await handleOperationFailure(
-            operationResultLog,
-            filter,
-            parseOperationResultLog,
-            `expectedId=${txId}`,
+          const watcherResult = await handleOperationFailure({
+            eventLog: matchingLog,
+            logFilter,
+            parseEvent: parseOperationResultLog,
             chainId,
-            provider,
-            log,
-          );
+            signal,
+            powers: { provider, log, setTimeout },
+          });
 
-          if (result) {
-            return finish(result);
-          }
+          if (watcherResult) finish(watcherResult);
           return;
         }
 
         // No OperationResult event — check for transaction revert
-        const result = await handleTxRevert(
+        const watcherResult = await handleTxRevert({
           receipt,
           txHash,
-          `txId=${txId}`,
           chainId,
-          provider,
-          log,
-        );
-        if (result) {
-          return finish(result);
+          signal,
+          powers: { provider, log, setTimeout },
+        });
+        if (watcherResult) {
+          return finish(watcherResult);
         }
       } catch (e) {
-        log(
-          `Error processing WebSocket message for txId=${txId}:`,
-          e instanceof Error ? e.message : String(e),
-        );
+        const errorMsg = e?.message || String(e);
+        log(`Error processing WebSocket message: ${errorMsg}`);
       }
     };
 
     const subscribe = async () => {
+      // Verify liveness.
       await provider.getNetwork();
 
+      // Attach message handler before subscribing to avoid race condition
       ws.on('message', messageHandler);
       cleanups.unshift(() => ws.off('message', messageHandler));
 
@@ -372,6 +394,11 @@ export const watchOperationResult = ({
           hashesOnly: false,
         },
       ]);
+      cleanups.unshift(() =>
+        provider
+          .send('eth_unsubscribe', [subId])
+          .catch(e => log(`Failed to unsubscribe:`, e)),
+      );
       log(`Subscribed with subId=${subId} for router=${routerAddress}`);
     };
 
@@ -381,13 +408,14 @@ export const watchOperationResult = ({
       ws.once('open', () => subscribe().catch(fail));
     }
 
-    timeoutId = setTimeout(() => {
-      if (!done) {
-        log(
-          `[${PendingTxCode.ROUTED_GMP_TX_NOT_FOUND}] ✗ No matching OperationResult found within ${timeoutMs / 60000} minutes`,
-        );
-      }
+    // Intentional: does not resolve/reject; only logs on timeout
+    const timeoutId = setTimeout(() => {
+      if (done) return;
+      log(
+        `[${PendingTxCode.ROUTED_GMP_TX_NOT_FOUND}] ✗ No matching OperationResult found within ${timeoutMs / 60000} minutes`,
+      );
     }, timeoutMs);
+    cleanups.unshift(() => clearTimeout(timeoutId));
   });
 };
 
@@ -432,14 +460,22 @@ export const lookBackOperationResult = async ({
     // The txId must be padded to match sourceAddress length (see padTxId).
     const paddedTxId = padTxId(txId, sourceAddress);
     const expectedIdHash = id(paddedTxId);
+    const expectedSourceAddressHash = id(sourceAddress);
 
     log(
-      `Searching blocks ${savedFromBlock} → ${toBlock} for OperationResult with id ${txId} (hash: ${expectedIdHash})`,
+      `Searching blocks ${savedFromBlock} → ${toBlock} for OperationResult with id ${txId} (hash: ${expectedIdHash}, sourceAddressHash: ${expectedSourceAddressHash})`,
     );
 
+    // The sourceAddressIndex topic authenticates the event against the LCA that
+    // sent this transaction's message; the shared router emits events for all
+    // sources, and any of them can carry a colliding id hash.
     const baseFilter: Filter = {
       address: routerAddress,
-      topics: [OPERATION_RESULT_SIGNATURE, expectedIdHash],
+      topics: [
+        OPERATION_RESULT_SIGNATURE,
+        expectedIdHash,
+        expectedSourceAddressHash,
+      ],
     };
 
     const updateFailedTxLowerBound = (_from: number, to: number) =>
@@ -447,10 +483,7 @@ export const lookBackOperationResult = async ({
 
     // Options shared by both scans. The abort signal propagates external
     // cancellation.
-    const { signal: sharedSignal } = makeAbortController(
-      undefined,
-      signal ? [signal] : [],
-    );
+    const { signal: sharedSignal } = makeAbortController(undefined, [signal]);
 
     // Phase 1: Scan for OperationResult events (cheap: uses eth_getLogs)
     const matchingEvent = await scanEvmLogsInChunks({
@@ -466,8 +499,13 @@ export const lookBackOperationResult = async ({
       predicate: ev => {
         try {
           const parsed = parseOperationResultLog(ev);
-          log(`Check: idHash=${parsed.idHash} success=${parsed.success}`);
-          return parsed.idHash === expectedIdHash;
+          log(
+            `Check: idHash=${parsed.idHash} txId=${parsed.txId} sourceAddressHash=${parsed.sourceAddressHash} success=${parsed.success}`,
+          );
+          return (
+            parsed.idHash === expectedIdHash &&
+            parsed.sourceAddressHash === expectedSourceAddressHash
+          );
         } catch (e) {
           log(`Parse error:`, e);
           return false;
@@ -487,15 +525,14 @@ export const lookBackOperationResult = async ({
       }
 
       // Failure case: wait for confirmations before declaring failure
-      const result = await handleOperationFailure(
-        matchingEvent,
-        baseFilter,
-        parseOperationResultLog,
-        `txId=${txId}`,
+      const result = await handleOperationFailure({
+        eventLog: matchingEvent,
+        logFilter: baseFilter,
+        parseEvent: parseOperationResultLog,
         chainId,
-        provider,
-        log,
-      );
+        signal: sharedSignal,
+        powers: { provider, log, setTimeout },
+      });
       deleteTxBlockLowerBound(kvStore, txId);
       deleteTxBlockLowerBound(kvStore, txId, FAILED_TX_SCOPE);
 
@@ -514,7 +551,15 @@ export const lookBackOperationResult = async ({
       signal: sharedSignal,
       toAddress: routerAddress,
       verifyFailedTx: tx =>
-        matchesTxPayload(tx.data, paddedTxId, payloadHash, log, tx.hash, txId),
+        matchesTxPayload(
+          tx.data,
+          paddedTxId,
+          payloadHash,
+          log,
+          tx.hash,
+          txId,
+          sourceAddress,
+        ),
       onRejectedChunk: updateFailedTxLowerBound,
     });
 
@@ -522,14 +567,13 @@ export const lookBackOperationResult = async ({
       log(`Found matching failed transaction`);
       const receipt = await provider.getTransactionReceipt(failedTx.hash);
       if (receipt) {
-        const result = await handleTxRevert(
+        const result = await handleTxRevert({
           receipt,
-          failedTx.hash,
-          `txId=${txId}`,
+          txHash: failedTx.hash,
           chainId,
-          provider,
-          log,
-        );
+          signal: sharedSignal,
+          powers: { provider, log, setTimeout },
+        });
         if (result) {
           deleteTxBlockLowerBound(kvStore, txId);
           deleteTxBlockLowerBound(kvStore, txId, FAILED_TX_SCOPE);

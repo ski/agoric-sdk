@@ -6,47 +6,26 @@
  * In the wrapped case, we don't want to repeat stuff from the permit envelope.
  * {@link OperationTypes}
  *
- * Currently all types and helpers are built around a hard-coded Ymax product
- * name but with some effort this could be parametrizable
+ * The generic machinery lives in `@agoric/orchestration`; this module defines
+ * the Ymax {@link YmaxPortfolioMessageSchema} and binds the helpers to it.
  */
 
 import type {
-  Address,
-  TypedData,
-  TypedDataDomain,
-  TypedDataToPrimitiveTypes,
-} from 'abitype';
-import type { TypedDataDefinition } from 'viem';
-import type { TypedDataParameter } from '@agoric/orchestration/src/utils/abitype.js';
+  TypedDataParameter,
+  TypedDataToStructType,
+} from '@agoric/orchestration/src/utils/abitype.js';
+import { TokenPermissionsComponents } from '@agoric/orchestration/src/utils/permit2.ts';
 import {
-  type Witness,
-  type getPermitWitnessTransferFromData,
-  type getPermitBatchWitnessTransferFromData,
-  makeWitness,
-  TokenPermissionsComponents,
-} from '@agoric/orchestration/src/utils/permit2.js';
-import { sameEvmAddress } from '@agoric/orchestration/src/utils/address.js';
-
-const YMAX_DOMAIN_NAME = 'Ymax';
-const YMAX_DOMAIN_VERSION = '1';
-
-const YMAX_WITNESS_FIELD_NAME_PREFIX = 'ymax';
-
-const StandaloneDomainTypeParams = [
-  { name: 'name', type: 'string' },
-  { name: 'version', type: 'string' },
-  { name: 'chainId', type: 'uint256' },
-  { name: 'verifyingContract', type: 'address' },
-] as const satisfies TypedDataParameter[];
-
-const YmaxStandaloneDomainBase = {
-  name: YMAX_DOMAIN_NAME,
-  version: YMAX_DOMAIN_VERSION,
-} as const satisfies TypedDataDomain;
-export type YmaxFullDomain = typeof YmaxStandaloneDomainBase & {
-  chainId: bigint;
-  verifyingContract: Address;
-};
+  makeEIP712MessageKit,
+  type EIP712MessageKit,
+  type EIP712MessageSchema,
+  type FullDomain,
+  type OperationType,
+  type PermitBatchWitnessTransferFromOperationData,
+  type PermitWitnessTransferFromOperationData,
+  type StandaloneOperationData,
+  type WitnessTypeParam,
+} from '@agoric/orchestration/src/utils/eip712-messages.ts';
 
 // A param to designate the portfolio in operations by its `portfolioId`
 const PortfolioIdParam = {
@@ -54,23 +33,48 @@ const PortfolioIdParam = {
   type: 'uint256',
 } as const satisfies TypedDataParameter;
 
-// XXX: Remove
-const SharedPortfolioTypeParams = [] as const satisfies TypedDataParameter[];
-
-/**
- * Fields included in Permit data that we don't want duplicated in witness data,
- * so only included in standalone typed data.
- */
-const PortfolioStandaloneTypeParams = [
-  { name: 'nonce', type: 'uint256' },
-  { name: 'deadline', type: 'uint256' },
-] as const satisfies TypedDataParameter[];
-
 /**
  * The set of portfolio operations supported by EVM Wallets, and their associated params
  */
 const OperationTypes = {
-  OpenPortfolio: [{ name: 'allocations', type: 'Allocation[]' }],
+  /**
+   * Open a portfolio, optionally in the same signed message enabling
+   * auto-features and/or granting portfolio permissions to an automation
+   * agent's Agoric address, now that `features`/`grantee` can be marked
+   * `optional` in the EIP-712 type definition. This is the preferred,
+   * general form of the former separate {@link OpenPortfolioWithAutoFeatures}
+   * / {@link OpenPortfolioWithGrant} operations, which remain supported as
+   * distinct operation types for backward compatibility with existing
+   * clients/messages, but should not be needed for new callers. Granting
+   * delivers the delegation to `grantee.address`, exactly as a standalone
+   * {@link Grant} would; enabling auto-features behaves exactly as a
+   * standalone {@link SetAutoFeatures} would.
+   *
+   * - allocations: initial target allocation across instruments
+   * - features: auto-features to enable on open, if any
+   * - grantee: delegation recipient and encoded portfolio permissions, if any
+   */
+  OpenPortfolio: [
+    { name: 'allocations', type: 'Allocation[]' },
+    { name: 'features', type: 'PortfolioAutoFeatures', optional: true },
+    { name: 'grantee', type: 'DelegationGrantee', optional: true },
+  ],
+  /**
+   * @deprecated prefer {@link OpenPortfolio} with its optional `features`
+   * field. Kept as a distinct operation type for backward compatibility.
+   */
+  OpenPortfolioWithAutoFeatures: [
+    { name: 'allocations', type: 'Allocation[]' },
+    { name: 'features', type: 'PortfolioAutoFeatures' },
+  ],
+  /**
+   * @deprecated prefer {@link OpenPortfolio} with its optional `grantee`
+   * field. Kept as a distinct operation type for backward compatibility.
+   */
+  OpenPortfolioWithGrant: [
+    { name: 'allocations', type: 'Allocation[]' },
+    { name: 'grantee', type: 'DelegationGrantee' },
+  ],
   Rebalance: [PortfolioIdParam],
   SetTargetAllocation: [
     { name: 'allocations', type: 'Allocation[]' },
@@ -84,7 +88,52 @@ const OperationTypes = {
    * - token: ERC-20 token contract address (must be USDC contract on the destination chain)
    */
   Withdraw: [{ name: 'withdraw', type: 'Asset' }, PortfolioIdParam],
-} as const satisfies TypedData;
+  /**
+   * Grant portfolio permissions on a portfolio to another Agoric address
+   * (e.g. an automation agent). The contract delivers an invitation whose
+   * redeemed result can be saved in the grantee's wallet store and used via
+   * wallet invocation.
+   *
+   * - accountHolder: bech32 Agoric address that will receive the invitation
+   * - permissions: encoded portfolio permissions (see PortfolioPermissions)
+   */
+  Grant: [
+    { name: 'accountHolder', type: 'string' },
+    { name: 'permissions', type: 'PortfolioPermissions' },
+    PortfolioIdParam,
+  ],
+  /** Atomically replace an external delegation's complete permissions. */
+  ChangePermissions: [
+    { name: 'agentId', type: 'uint256' },
+    { name: 'permissions', type: 'PortfolioPermissions' },
+    PortfolioIdParam,
+  ],
+  /** Irreversibly revoke an external delegation. */
+  Revoke: [{ name: 'agentId', type: 'uint256' }, PortfolioIdParam],
+  /**
+   * Update which auto-features are enabled for a portfolio. The contract will
+   * generate a permissioned delegation as necessary and deliver it to the planner.
+   */
+  SetAutoFeatures: [
+    { name: 'features', type: 'PortfolioAutoFeatures' },
+    PortfolioIdParam,
+  ],
+  /**
+   * Accept ownership of a portfolio whose current owner (an Agoric account)
+   * designated the signer as its new owner. Completes the transfer: the
+   * portfolio's source EVM account becomes the signer's account on the
+   * domain's chain.
+   */
+  AcceptOwnership: [PortfolioIdParam],
+  // `satisfies Record<string, readonly TypedDataParameter[]>` rather than
+  // abitype's own `TypedData` (whose `TypedDataParameter` is strictly
+  // `{name, type}`) so struct fields here can carry the repo-local `optional`
+  // marker without tripping excess-property checks on this literal. Downstream
+  // consumption (e.g. `satisfies TypedData` on values derived from `typeof
+  // OperationTypes`) is unaffected: those check a type reference structurally,
+  // and an extra optional `optional?` property doesn't break assignability to
+  // abitype's `TypedData`.
+} as const satisfies Record<string, readonly TypedDataParameter[]>;
 type OperationTypes = typeof OperationTypes;
 export type OperationTypeNames = keyof OperationTypes;
 
@@ -94,7 +143,28 @@ const OperationSubTypes = {
     { name: 'portion', type: 'uint256' },
   ],
   Asset: TokenPermissionsComponents,
-} as const satisfies TypedData;
+  /** @see {@link PortfolioPermissions} */
+  PortfolioPermissions: [
+    { name: 'allocation', type: 'bool', optional: true },
+    { name: 'maxWeightBps', type: 'uint256', optional: true },
+    { name: 'minVaultTvlUsd', type: 'uint256', optional: true },
+    { name: 'maxVaultShareBps', type: 'uint256', optional: true },
+  ],
+  DelegationGrantee: [
+    { name: 'address', type: 'string' },
+    { name: 'permissions', type: 'PortfolioPermissions' },
+  ],
+  /**
+   * @see {@link PortfolioAutoFeatures}
+   *
+   * Both fields are `optional` so a `SetAutoFeatures` message can flip a
+   * single feature while leaving the other at its current on-chain value.
+   */
+  PortfolioAutoFeatures: [
+    { name: 'rebalance', type: 'bool', optional: true },
+    { name: 'claimRewards', type: 'bool', optional: true },
+  ],
+} as const satisfies Record<string, readonly TypedDataParameter[]>;
 
 /**
  * Target allocation for portfolio positions.
@@ -105,262 +175,127 @@ const OperationSubTypes = {
  * - [{instrument: 'A', portion: 60}, {instrument: 'B', portion: 40}] => 60:40 ratio
  * - [{instrument: 'A', portion: 6}, {instrument: 'B', portion: 4}] => 6:4 ratio (same as 60:40)
  */
-export type TargetAllocation = TypedDataToPrimitiveTypes<
-  typeof OperationSubTypes
->['Allocation'];
-type YmaxOperationTypesWithSubTypes<
-  T extends string,
-  P extends readonly TypedDataParameter[],
-> = {
-  [K in T]: P;
-} & typeof OperationSubTypes;
+export type TargetAllocation = TypedDataToStructType<
+  typeof OperationSubTypes,
+  'Allocation'
+>;
+
+export type PortfolioPermissionsEIP712 = TypedDataToStructType<
+  typeof OperationSubTypes,
+  'PortfolioPermissions'
+>;
+
+export type PortfolioAutoFeaturesEIP712 = TypedDataToStructType<
+  typeof OperationSubTypes,
+  'PortfolioAutoFeatures'
+>;
 
 /**
- * In the wrapped case, the domain is fixed by permit2, so we can't choose name/version there.
- * so we put the ymax-specifc domain name and version in the type name.
+ * The schema of Ymax portfolio operation messages.
  */
-const getYmaxWitnessTypeName = <T extends OperationTypeNames>(operation: T) =>
-  `${YMAX_DOMAIN_NAME}V${YMAX_DOMAIN_VERSION}${operation}` as const;
-type YmaxWitnessTypeName<T extends OperationTypeNames> = ReturnType<
-  typeof getYmaxWitnessTypeName<T>
->;
-const getYmaxWitnessFieldName = <T extends OperationTypeNames>(operation: T) =>
-  `${YMAX_WITNESS_FIELD_NAME_PREFIX}${operation}` as const;
-type YmaxWitnessFieldName<T extends OperationTypeNames> = ReturnType<
-  typeof getYmaxWitnessFieldName<T>
->;
+export const YmaxPortfolioMessageSchema = {
+  domainName: 'Ymax',
+  domainVersion: '1',
+  witnessFieldNamePrefix: 'ymax',
+  operationTypes: OperationTypes,
+  subTypes: OperationSubTypes,
+} as const satisfies EIP712MessageSchema;
+export type YmaxPortfolioMessageSchema = typeof YmaxPortfolioMessageSchema;
+
+/**
+ * Ymax messages must have a `deadline` (an absolute time, in seconds since
+ * the Unix epoch) at most this far into the future.
+ */
+export const MAX_YMAX_DEADLINE_OFFSET_SECONDS = 60n * 60n * 24n; // 1 day
+
+type YmaxPortfolioMessageKit = EIP712MessageKit<YmaxPortfolioMessageSchema>;
+const ymaxPortfolioMessageKit: YmaxPortfolioMessageKit = makeEIP712MessageKit(
+  YmaxPortfolioMessageSchema,
+);
+
+export type YmaxFullDomain = FullDomain<YmaxPortfolioMessageSchema>;
+
 export type YmaxWitnessTypeParam<
   T extends OperationTypeNames = OperationTypeNames,
-> = TypedDataParameter<
-  YmaxWitnessFieldName<T>,
-  Extract<keyof YmaxWitnessOperationTypes<T>, string>
+> = WitnessTypeParam<YmaxPortfolioMessageSchema, T>;
+
+export type YmaxOperationType<T extends OperationTypeNames> = OperationType<
+  YmaxPortfolioMessageSchema,
+  T
 >;
 
 /**
- * showing a field named "witness" in the wallet signing UI is... boring
- * so let's put something more relevant like the @{link OperationTypes}: Deposit etc.
+ * @deprecated Use `getOperationTypes` of
+ * `makeEIP712MessageKit(YmaxPortfolioMessageSchema)` from
+ * `@agoric/orchestration/src/utils/eip712-messages.js` instead.
  */
-const getYmaxWitnessTypeParam = <T extends OperationTypeNames>(
-  operation: T,
-): YmaxWitnessTypeParam<T> => ({
-  name: getYmaxWitnessFieldName(operation),
-  type: getYmaxWitnessTypeName(operation) as YmaxWitnessTypeParam<T>['type'],
-});
+export const getYmaxOperationTypes: YmaxPortfolioMessageKit['getOperationTypes'] =
+  ymaxPortfolioMessageKit.getOperationTypes;
 
-// TODO: Filter operation types to only those needed for witness/standalone
-type YmaxWitnessOperationTypes<
-  T extends OperationTypeNames = OperationTypeNames,
-> = {
-  [K in T as YmaxWitnessTypeName<K>]: [
-    ...OperationTypes[K],
-    ...typeof SharedPortfolioTypeParams,
-  ];
-};
-type YmaxWitnessTypes<T extends OperationTypeNames = OperationTypeNames> =
-  YmaxWitnessOperationTypes<T> & typeof OperationSubTypes;
-type YmaxStandaloneOperationTypes<
-  T extends OperationTypeNames = OperationTypeNames,
-> = {
-  [K in T]: [
-    ...OperationTypes[K],
-    ...typeof SharedPortfolioTypeParams,
-    ...typeof PortfolioStandaloneTypeParams,
-  ];
-};
-type YmaxStandaloneTypes<T extends OperationTypeNames = OperationTypeNames> =
-  YmaxStandaloneOperationTypes<T> &
-    typeof OperationSubTypes & {
-      EIP712Domain: typeof StandaloneDomainTypeParams;
-    };
+/**
+ * @deprecated Use `getWitness` of
+ * `makeEIP712MessageKit(YmaxPortfolioMessageSchema)` from
+ * `@agoric/orchestration/src/utils/eip712-messages.js` instead.
+ */
+export const getYmaxWitness: YmaxPortfolioMessageKit['getWitness'] =
+  ymaxPortfolioMessageKit.getWitness;
 
-export type YmaxOperationType<T extends OperationTypeNames> =
-  TypedDataToPrimitiveTypes<OperationTypes & typeof OperationSubTypes>[T];
+/**
+ * @deprecated Use `getStandaloneDomain` of
+ * `makeEIP712MessageKit(YmaxPortfolioMessageSchema)` from
+ * `@agoric/orchestration/src/utils/eip712-messages.js` instead.
+ */
+export const getYmaxStandaloneDomain: YmaxPortfolioMessageKit['getStandaloneDomain'] =
+  ymaxPortfolioMessageKit.getStandaloneDomain;
 
-type YmaxWitnessData<T extends OperationTypeNames> = TypedDataToPrimitiveTypes<
-  YmaxWitnessTypes<T>
->[YmaxWitnessTypeParam<T>['type']];
-type YmaxStandaloneData<T extends OperationTypeNames> =
-  TypedDataToPrimitiveTypes<YmaxStandaloneTypes<T>>[T];
-
-const getYmaxOperationAndSubTypes = <
-  T extends string,
-  P extends readonly TypedDataParameter[],
->(
-  operation: T,
-  params: P,
-) =>
-  ({
-    [operation]: params,
-    ...OperationSubTypes,
-  }) as YmaxOperationTypesWithSubTypes<T, P> satisfies TypedData;
-
-const getYmaxWitnessTypes = <T extends OperationTypeNames>(operation: T) =>
-  getYmaxOperationAndSubTypes(getYmaxWitnessTypeName(operation), [
-    ...OperationTypes[operation],
-    ...SharedPortfolioTypeParams,
-  ]) as YmaxWitnessTypes<T> satisfies TypedData;
-
-const getYmaxStandaloneTypes = <T extends OperationTypeNames>(operation: T) =>
-  ({
-    EIP712Domain: StandaloneDomainTypeParams,
-    ...getYmaxOperationAndSubTypes(operation, [
-      ...OperationTypes[operation],
-      ...SharedPortfolioTypeParams,
-      ...PortfolioStandaloneTypeParams,
-    ]),
-  }) as YmaxStandaloneTypes<T> satisfies TypedData;
-
-export const getYmaxOperationTypes = <T extends OperationTypeNames>(
-  operation: T,
-) =>
-  getYmaxOperationAndSubTypes(operation, OperationTypes[operation]) as {
-    [K in T]: OperationTypes[K];
-  } & typeof OperationSubTypes satisfies TypedData;
-
-export const getYmaxWitness = <T extends OperationTypeNames>(
-  operation: T,
-  data: NoInfer<YmaxWitnessData<T>>,
-): Witness<YmaxWitnessTypes<T>, YmaxWitnessTypeParam<T>> =>
-  makeWitness<YmaxWitnessTypes<T>, YmaxWitnessTypeParam<T>>(
-    data,
-    getYmaxWitnessTypes(operation),
-    getYmaxWitnessTypeParam(operation),
-  );
-
-export const getYmaxStandaloneDomain = (
-  chainId: bigint | number,
-  verifyingContract: Address,
-): YmaxFullDomain => ({
-  ...YmaxStandaloneDomainBase,
-  chainId: BigInt(chainId),
-  verifyingContract,
-});
-
-export const getYmaxStandaloneOperationData = <T extends OperationTypeNames>(
-  data: NoInfer<YmaxStandaloneData<T>>,
-  operation: T,
-  chainId: bigint | number,
-  verifyingContract: Address,
-): TypedDataDefinition<YmaxStandaloneTypes<T>, T, T> & {
-  domain: YmaxFullDomain;
-} => {
-  const types = getYmaxStandaloneTypes(operation);
-
-  return {
-    domain: getYmaxStandaloneDomain(chainId, verifyingContract),
-    types,
-    primaryType: operation,
-    message: data as TypedDataToPrimitiveTypes<YmaxStandaloneTypes<T>>[T],
-  } as TypedDataDefinition<YmaxStandaloneTypes<T>, T, T> & {
-    domain: YmaxFullDomain;
-  };
-};
+/**
+ * @deprecated Use `getStandaloneOperationData` of
+ * `makeEIP712MessageKit(YmaxPortfolioMessageSchema)` from
+ * `@agoric/orchestration/src/utils/eip712-messages.js` instead.
+ */
+export const getYmaxStandaloneOperationData: YmaxPortfolioMessageKit['getStandaloneOperationData'] =
+  ymaxPortfolioMessageKit.getStandaloneOperationData;
 
 export type YmaxStandaloneOperationData<
   T extends OperationTypeNames = OperationTypeNames,
-> = ReturnType<typeof getYmaxStandaloneOperationData<T>>;
+> = StandaloneOperationData<YmaxPortfolioMessageSchema, T>;
 
 export type YmaxPermitWitnessTransferFromData<
   T extends OperationTypeNames = OperationTypeNames,
-> = ReturnType<
-  typeof getPermitWitnessTransferFromData<
-    YmaxWitnessTypes<T>,
-    YmaxWitnessTypeParam<T>
-  >
->;
+> = PermitWitnessTransferFromOperationData<YmaxPortfolioMessageSchema, T>;
 
 export type YmaxPermitBatchWitnessTransferFromData<
   T extends OperationTypeNames = OperationTypeNames,
-> = ReturnType<
-  typeof getPermitBatchWitnessTransferFromData<
-    YmaxWitnessTypes<T>,
-    YmaxWitnessTypeParam<T>
-  >
->;
+> = PermitBatchWitnessTransferFromOperationData<YmaxPortfolioMessageSchema, T>;
 
-export function validateYmaxDomainBase(
-  domain: TypedDataDomain,
-): asserts domain is typeof YmaxStandaloneDomainBase {
-  if (domain.name !== YMAX_DOMAIN_NAME) {
-    throw new Error(
-      `Invalid Ymax domain name: ${domain.name} (expected ${YMAX_DOMAIN_NAME})`,
-    );
-  }
-  if (domain.version !== YMAX_DOMAIN_VERSION) {
-    throw new Error(
-      `Invalid Ymax domain version: ${domain.version} (expected ${YMAX_DOMAIN_VERSION})`,
-    );
-  }
-}
+/**
+ * @deprecated Use `validateDomainBase` of
+ * `makeEIP712MessageKit(YmaxPortfolioMessageSchema)` from
+ * `@agoric/orchestration/src/utils/eip712-messages.js` instead.
+ */
+export const validateYmaxDomainBase: YmaxPortfolioMessageKit['validateDomainBase'] =
+  ymaxPortfolioMessageKit.validateDomainBase;
 
-export function validateYmaxDomain(
-  domain: TypedDataDomain,
-  validContractAddresses?:
-    | Partial<Record<number | string, Address>>
-    | undefined,
-): asserts domain is YmaxFullDomain {
-  const baseDomain = domain;
-  validateYmaxDomainBase(baseDomain);
+/**
+ * @deprecated Use `validateDomain` of
+ * `makeEIP712MessageKit(YmaxPortfolioMessageSchema)` from
+ * `@agoric/orchestration/src/utils/eip712-messages.js` instead.
+ */
+export const validateYmaxDomain: YmaxPortfolioMessageKit['validateDomain'] =
+  ymaxPortfolioMessageKit.validateDomain;
 
-  if (
-    typeof domain.chainId !== 'bigint' ||
-    domain.verifyingContract === undefined
-  ) {
-    throw new Error(`Ymax domain must include chain ID and verifying contract`);
-  }
+/**
+ * @deprecated Use `validateOperationTypeName` of
+ * `makeEIP712MessageKit(YmaxPortfolioMessageSchema)` from
+ * `@agoric/orchestration/src/utils/eip712-messages.js` instead.
+ */
+export const validateYmaxOperationTypeName: YmaxPortfolioMessageKit['validateOperationTypeName'] =
+  ymaxPortfolioMessageKit.validateOperationTypeName;
 
-  if (validContractAddresses) {
-    const chainIdStr = String(domain.chainId);
-
-    if (!(chainIdStr in validContractAddresses)) {
-      throw new Error(`Unknown chain ID in Ymax domain: ${domain.chainId}`);
-    }
-
-    if (
-      !sameEvmAddress(
-        domain.verifyingContract,
-        validContractAddresses[chainIdStr],
-      )
-    ) {
-      throw new Error(
-        `Invalid verifying contract for chain ID ${domain.chainId}: ${domain.verifyingContract} (expected ${validContractAddresses[chainIdStr]})`,
-      );
-    }
-  }
-
-  // XXX: check no extra fields?
-}
-
-export function validateYmaxOperationTypeName<T extends OperationTypeNames>(
-  typeName: string,
-): asserts typeName is T {
-  if (!(typeName in OperationTypes)) {
-    throw new Error(
-      `Unknown Ymax operation type: ${typeName} (expected one of ${Object.keys(OperationTypes).join(', ')})`,
-    );
-  }
-}
-
-export const splitWitnessFieldType = <T extends OperationTypeNames>(
-  fieldName: `${typeof YMAX_DOMAIN_NAME}V${typeof YMAX_DOMAIN_VERSION}${T}`,
-) => {
-  const match =
-    fieldName.startsWith(YMAX_DOMAIN_NAME) &&
-    fieldName.substring(YMAX_DOMAIN_NAME.length).match(/^V(\d+)(\w+)$/u);
-  if (!match) {
-    throw new Error(`Invalid witness field type name: ${fieldName}`);
-  }
-  const [, version, operation] = match;
-  const domain = {
-    name: YMAX_DOMAIN_NAME,
-    version,
-  } satisfies TypedDataDomain;
-
-  validateYmaxDomainBase(domain);
-  validateYmaxOperationTypeName<T>(operation);
-
-  return {
-    domain,
-    primaryType: operation,
-  };
-};
+/**
+ * @deprecated Use `splitWitnessFieldType` of
+ * `makeEIP712MessageKit(YmaxPortfolioMessageSchema)` from
+ * `@agoric/orchestration/src/utils/eip712-messages.js` instead.
+ */
+export const splitWitnessFieldType: YmaxPortfolioMessageKit['splitWitnessFieldType'] =
+  ymaxPortfolioMessageKit.splitWitnessFieldType;

@@ -13,20 +13,176 @@ import type { InstrumentId } from '../src/instruments.js';
 import type { PublishedTx } from '../src/resolver.js';
 import type {
   AssetPlaceRef,
+  ClaimRewardsSelector,
   FlowDetail,
   FlowKey,
   FlowStatus,
   FlowStep,
+  FundsFlowPlan,
+  FundsFlowPlanExt,
   InterChainAccountRef,
+  PortfolioAgentKey,
   LocalChainAccountRef,
+  MovementDesc,
+  MovementDescExt,
+  WithdrawParams,
+  PlanObservations,
+  HoldingDetail,
+  TypedHoldingDetail,
+  HoldingKind,
+  PortfolioBalancePlaceRef,
   PortfolioKey,
+  PortfolioPublishedPathTypes,
   ProposalType,
   SeatKeyword,
   StatusFor,
+  SwapSelector,
   TargetAllocation,
 } from '../src/types.js';
 
 declare const natAmount: NatAmount;
+const numericMovement = {
+  src: 'Aave_Base',
+  dest: '@Base',
+  amount: natAmount,
+} as const;
+const fullWithdrawal = { ...numericMovement, withdraw: { max: true } } as const;
+expectAssignable<WithdrawParams>({});
+expectAssignable<WithdrawParams>({ max: false });
+expectAssignable<WithdrawParams>({ max: true });
+expectAssignable<WithdrawParams>({ amountOfShares: 0n });
+expectNotAssignable<WithdrawParams>({ max: false, amountOfShares: 0n });
+expectNotAssignable<WithdrawParams>({ max: true, amountOfShares: 0n });
+expectNotAssignable<WithdrawParams>({ max: 'yes' });
+expectNotAssignable<WithdrawParams>({ amountOfShares: 123 });
+expectNotAssignable<WithdrawParams>({ amountOfShares: '123' });
+expectNotAssignable<WithdrawParams>({ srcKind: 'shares' });
+expectNotAssignable<WithdrawParams>({ srcToken: '0x1234' });
+expectNotAssignable<WithdrawParams>({ srcAmount: 0n });
+expectAssignable<MovementDesc>(numericMovement);
+expectAssignable<MovementDesc>(fullWithdrawal);
+expectAssignable<MovementDesc>({ ...numericMovement, withdraw: {} });
+expectAssignable<MovementDesc>({
+  ...numericMovement,
+  withdraw: { max: false },
+});
+expectNotAssignable<MovementDesc>({
+  src: 'Aave_Base',
+  dest: '@Base',
+  withdraw: { max: true },
+});
+expectNotAssignable<MovementDesc>({
+  ...numericMovement,
+  withdraw: { max: 'yes' },
+});
+expectNotAssignable<MovementDesc>({ ...fullWithdrawal, amount: 'MAX' });
+expectAssignable<FundsFlowPlan>({ flow: [numericMovement, fullWithdrawal] });
+const futureMovement = {
+  src: 'FutureVault_FutureChain',
+  dest: '@FutureChain',
+  amount: natAmount,
+  withdraw: { amountOfShares: 0n },
+  futureField: { version: 2 },
+} as const;
+expectAssignable<MovementDescExt>(numericMovement);
+expectAssignable<MovementDescExt>(fullWithdrawal);
+expectAssignable<MovementDescExt>(futureMovement);
+expectNotAssignable<MovementDesc>(futureMovement);
+expectNotAssignable<MovementDescExt>({
+  src: 'FutureVault_FutureChain',
+  dest: '@FutureChain',
+  withdraw: { max: true },
+});
+expectNotAssignable<MovementDescExt>({ ...futureMovement, amount: undefined });
+expectNotAssignable<MovementDescExt>({ ...futureMovement, amount: 'MAX' });
+expectNotAssignable<MovementDescExt>({ ...futureMovement, src: 1 });
+expectNotAssignable<MovementDescExt>({ ...futureMovement, dest: 1 });
+expectNotAssignable<MovementDescExt>({ ...futureMovement, fee: 1n });
+expectNotAssignable<MovementDescExt>({
+  ...futureMovement,
+  withdraw: { max: 'yes' },
+});
+expectNotAssignable<MovementDescExt>({
+  ...futureMovement,
+  withdraw: { srcKind: 'reward' },
+});
+expectNotAssignable<MovementDescExt>({
+  ...futureMovement,
+  withdraw: { amountOfShares: 1 },
+});
+expectAssignable<FundsFlowPlanExt>({
+  flow: [numericMovement, fullWithdrawal, futureMovement],
+  order: [
+    [1, [0]],
+    [2, [1]],
+  ],
+  futurePlanField: true,
+});
+expectAssignable<FundsFlowPlanExt>({ flow: [] });
+expectNotAssignable<FundsFlowPlanExt>({
+  flow: [{ src: 'future', dest: 'future' }],
+});
+expectNotAssignable<FundsFlowPlanExt>({ flow: [], order: [[0, ['1']]] });
+expectAssignable<HoldingKind>('shares');
+expectAssignable<HoldingKind>('claimable-reward');
+expectAssignable<HoldingKind>('claimed-reward');
+expectNotAssignable<HoldingKind>('reward');
+expectAssignable<HoldingKind>('$ETH');
+expectNotAssignable<HoldingKind>('share');
+const rawHolding = {
+  place: 'ERC4626_morphoGauntletUsdcPrimeV2_Base',
+  kind: 'shares',
+  tokenId: '0x1234',
+  amount: 0n,
+  valueUusd: undefined,
+  balanceUsdc: undefined,
+} as const;
+expectAssignable<HoldingDetail>(rawHolding);
+expectAssignable<HoldingDetail>({ ...rawHolding, valueUusd: 0n });
+expectAssignable<HoldingDetail>({ ...rawHolding, valueUusd: undefined });
+expectNotAssignable<HoldingDetail>({ ...rawHolding, valueUusd: 1 });
+expectAssignable<HoldingDetail>({ ...rawHolding, balanceUsdc: undefined });
+expectNotAssignable<HoldingDetail>({ ...rawHolding, balanceUsdc: 1 });
+expectNotAssignable<HoldingDetail>({ ...rawHolding, amount: 123 });
+expectAssignable<HoldingDetail>({
+  ...rawHolding,
+  place: '@noble',
+  kind: 'token',
+  tokenId: 'uusdc',
+});
+expectNotAssignable<HoldingDetail>({ ...rawHolding, tokenId: 123 });
+expectNotAssignable<HoldingDetail>({ ...rawHolding, tokenId: 'uusdc' });
+expectAssignable<HoldingDetail>({
+  ...rawHolding,
+  place: '@Base',
+  kind: '$ETH',
+  tokenId: '',
+});
+expectNotAssignable<HoldingDetail>({
+  ...rawHolding,
+  place: '@Base',
+  kind: '$ETH',
+  tokenId: '0x1234',
+});
+declare const typedHolding: TypedHoldingDetail;
+if (typedHolding.place === '@Base' && typedHolding.kind === 'token') {
+  expectType<EvmAddress>(typedHolding.tokenId);
+}
+if (typedHolding.place === '@noble' && typedHolding.kind === 'token') {
+  expectType<string>(typedHolding.tokenId);
+}
+expectNotAssignable<HoldingDetail>({
+  ...rawHolding,
+  place: '@noble',
+  kind: '$USDC',
+  tokenId: '',
+});
+expectAssignable<PlanObservations>({
+  balances: {},
+  holdings: [rawHolding],
+  instrumentTvls: {},
+});
+expectAssignable<PlanObservations>({ balances: {}, instrumentTvls: {} });
 declare const chainId: CaipChainId;
 declare const accountId: AccountId;
 declare const address: EvmAddress;
@@ -60,6 +216,29 @@ const targetAllocation: TargetAllocation = {
 
 expectNotAssignable<TargetAllocation>({ Arbitrary: 100n });
 
+const planObservations = {
+  balances: {
+    '@Base': 2_000_000n,
+    Aave_Base: 8_000_000n,
+  },
+  instrumentTvls: {
+    Aave_Base: { tvlUsd: 20_000_000n },
+  },
+} satisfies PlanObservations;
+expectAssignable<PlanObservations>(planObservations);
+expectAssignable<PortfolioBalancePlaceRef>('@Base');
+expectAssignable<PortfolioBalancePlaceRef>('Aave_Base');
+expectNotAssignable<PortfolioBalancePlaceRef>('<Deposit>');
+expectNotAssignable<PortfolioBalancePlaceRef>('+agoric');
+expectNotAssignable<PlanObservations>({
+  ...planObservations,
+  balances: { Arbitrary: 1n },
+});
+expectNotAssignable<PlanObservations>({
+  ...planObservations,
+  instrumentTvls: { Arbitrary: { tvlUsd: 1n } },
+});
+
 const emptyGive: ProposalType['openPortfolio']['give'] = {};
 const openPortfolio = {
   give: {
@@ -69,23 +248,35 @@ const openPortfolio = {
   want: {},
 } satisfies ProposalType['openPortfolio'];
 expectType<ProposalType['openPortfolio']['give']>(emptyGive);
-expectType<ProposalType['openPortfolio']>(openPortfolio);
+expectAssignable<ProposalType['openPortfolio']>(openPortfolio);
 
 const rebalanceDeposit = {
   give: { Deposit: natAmount },
   want: {},
 } satisfies ProposalType['rebalance'];
-expectType<ProposalType['rebalance']>(rebalanceDeposit);
+expectAssignable<ProposalType['rebalance']>(rebalanceDeposit);
 expectNotAssignable<ProposalType['rebalance']>({
   want: { Deposit: natAmount },
   give: {},
+});
+expectNotAssignable<ProposalType['rebalance']>({
+  give: { Deposit: natAmount },
+  want: { Cash: natAmount },
+});
+expectNotAssignable<ProposalType['openPortfolio']>({
+  give: {},
+  want: { Cash: natAmount },
 });
 
 const withdrawProposal = {
   want: { Cash: natAmount },
   give: {},
 } satisfies ProposalType['withdraw'];
-expectType<ProposalType['withdraw']>(withdrawProposal);
+expectAssignable<ProposalType['withdraw']>(withdrawProposal);
+expectNotAssignable<ProposalType['withdraw']>({
+  want: { Cash: natAmount },
+  give: { Deposit: natAmount },
+});
 expectNotAssignable<ProposalType['withdraw']>({
   give: { Deposit: natAmount },
   want: {},
@@ -107,6 +298,72 @@ expectAssignable<FlowDetail>({
 expectNotAssignable<FlowDetail>({ type: 'deposit' });
 expectNotAssignable<FlowDetail>({ type: 'withdraw' });
 
+expectAssignable<FlowDetail>({
+  type: 'rebalance',
+  agent: 'agent1',
+  initiatingOperation: {
+    type: 'setTargetAllocation',
+    targetAllocation,
+    status: 'pending',
+  },
+});
+expectAssignable<FlowDetail>({
+  type: 'rebalance',
+  initiatingOperation: {
+    type: 'setTargetAllocation',
+    targetAllocation,
+    status: 'ok',
+    result: { policyVersion: 3 },
+  },
+});
+expectAssignable<FlowDetail>({
+  type: 'rebalance',
+  initiatingOperation: {
+    type: 'setTargetAllocation',
+    targetAllocation,
+    status: 'error',
+    error: 'mandate rejected',
+  },
+});
+expectNotAssignable<FlowDetail>({
+  type: 'rebalance',
+  initiatingOperation: {
+    type: 'setTargetAllocation',
+    targetAllocation,
+    status: 'ok',
+  },
+});
+expectNotAssignable<FlowDetail>({
+  type: 'deposit',
+  amount: natAmount,
+  initiatingOperation: {
+    type: 'setTargetAllocation',
+    targetAllocation,
+    status: 'ok',
+    result: { policyVersion: 3 },
+  },
+});
+
+expectAssignable<FlowDetail>({
+  type: 'deposit',
+  amount: natAmount,
+  initiatingOperation: {
+    type: 'openPortfolio',
+    targetAllocation,
+    status: 'ok',
+    result: { policyVersion: 1 },
+  },
+});
+expectNotAssignable<FlowDetail>({
+  type: 'rebalance',
+  initiatingOperation: {
+    type: 'openPortfolio',
+    targetAllocation,
+    status: 'ok',
+    result: { policyVersion: 1 },
+  },
+});
+
 expectAssignable<FlowStatus>({ state: 'run', step: 1, how: 'start' });
 expectAssignable<FlowStatus>({
   state: 'fail',
@@ -125,17 +382,50 @@ const flowStep: FlowStep = {
   dest: '+agoric',
 };
 
-const flowSteps: FlowStep[] = [flowStep, { ...flowStep, dest: '@Base' }];
+const flowSteps: FlowStep[] = [
+  flowStep,
+  { ...flowStep, dest: '@Base', phases: { apply: ['tx42'] } },
+  {
+    how: 'Compound',
+    amount: natAmount,
+    src: 'Compound_Arbitrum',
+    dest: '@Arbitrum',
+    rewardClaim: {
+      protocol: 'compound',
+      tokenId: '0x0000000000000000000000000000000000000abc',
+      expectedAmount: 1n,
+    },
+  },
+  {
+    how: 'swap',
+    amount: natAmount,
+    src: '@Arbitrum',
+    dest: '@Arbitrum',
+    tokenSwap: {
+      provider: '1inch',
+      tokenIn: '0x0000000000000000000000000000000000000abc',
+      tokenOut: '0x0000000000000000000000000000000000000def',
+      amountIn: 2n,
+      quotedAmountOut: 3n,
+      minAmountOut: 2n,
+    },
+  },
+];
 
-expectType<FlowKey>('flow1');
+expectAssignable<FlowKey>('flow1');
 expectNotAssignable<FlowKey>('flow');
 
-expectType<PortfolioKey>('portfolio2');
+expectAssignable<PortfolioKey>('portfolio2');
 expectNotAssignable<PortfolioKey>('portfolio');
 
-const flowsRunning: Record<FlowKey, FlowDetail> = {
+expectAssignable<PortfolioAgentKey>('agent3');
+expectNotAssignable<PortfolioAgentKey>('portfolio2agent3');
+
+const flowsRunning = {
   flow1: { type: 'withdraw', amount: natAmount },
-};
+  flow2: { type: 'rebalance', awaitingSteps: true },
+  flow3: { type: 'rebalance', awaitingSteps: false, agent: 'agent3' },
+} as const;
 
 const status: StatusFor = {
   contract: {
@@ -169,6 +459,7 @@ const status: StatusFor = {
       },
     },
   },
+  features: { agenticPlanning: true, experimentalSwap: false },
   evmWallet: {
     updated: 'messageUpdate',
     nonce: 1n,
@@ -200,6 +491,13 @@ const status: StatusFor = {
     flowCount: 0,
     flowsRunning,
   },
+  portfolioAgents: {
+    agent3: {
+      grantee: bech32Address,
+      permissions: { allocation: true },
+      state: 'active',
+    },
+  },
   position: {
     protocol: yieldProtocol,
     accountId,
@@ -215,8 +513,20 @@ const status: StatusFor = {
 };
 
 expectType<StatusFor>(status);
+expectType<StatusFor['features']>(
+  null as unknown as PortfolioPublishedPathTypes['ymax0.features'],
+);
+expectType<StatusFor['features']>(
+  null as unknown as PortfolioPublishedPathTypes['ymax1.features'],
+);
 
 // Ensure every Axelar chain key is covered by SupportedChain.
 expectAssignable<keyof typeof SupportedChain>(
   null as unknown as keyof typeof AxelarChain,
 );
+
+// Claim and swap selectors designate signed evidence by index.
+expectAssignable<ClaimRewardsSelector>({ protocol: 'merkl', index: 0 });
+expectAssignable<SwapSelector>({ provider: '1inch', index: 0 });
+expectNotAssignable<ClaimRewardsSelector>({ protocol: 'morpho', index: 0 });
+expectNotAssignable<SwapSelector>({ provider: 'oneInch', index: 0 });

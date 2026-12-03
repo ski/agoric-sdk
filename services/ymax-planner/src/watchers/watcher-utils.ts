@@ -4,13 +4,31 @@ import type { CaipChainId } from '@agoric/orchestration';
 import { depositFactoryCreateAndDepositInputs } from '@aglocal/portfolio-contract/src/utils/evm-orch-factory.ts';
 import { decodeAbiParameters } from 'viem';
 import type { EvmRpc } from '../evm-scanner.ts';
+import { waitForConfirmations } from '../evm-scanner.ts';
 import {
+  getBlockTimeMs,
   getConfirmationsRequired,
   getRevertConfirmationsRequired,
 } from '../support.ts';
 
+export type RetryOptions = {
+  /** Maximum number of retry attempts */
+  limit: number;
+  /** Maximum delay between retries in milliseconds */
+  backoffLimit: number;
+};
+
+export const DEFAULT_RETRY_OPTIONS: RetryOptions = {
+  limit: 5,
+  backoffLimit: 3000,
+};
+
 /** Scope tag for failed-transaction lookback searches. */
 export const FAILED_TX_SCOPE = 'failedTx';
+
+// Re-exported from its canonical leaf module (avoids an import cycle with the
+// RPC layer, which also throws it).
+export { WatcherTransportError } from '../errors.ts';
 
 //#region Axelar execute calldata extraction
 // AxelarExecutable entrypoint (standard)
@@ -138,6 +156,26 @@ export const extractPayloadHash = (data: string): string | null => {
 };
 
 /**
+ * Parses the `execute(bytes32, string, string, bytes)` calldata and returns the
+ * Axelar GMP `sourceAddress` (arg index 2) — the account on the source chain
+ * that sent the message.
+ *
+ * @param data - Transaction input data (the full `execute()` calldata)
+ * @returns The source address, or null if parsing fails
+ */
+export const extractExecuteSourceAddress = (data: string): string | null => {
+  try {
+    const parsed = axelarExecuteIface.parseTransaction({ data });
+    if (!parsed) return null;
+
+    const [_commandId, _sourceChain, sourceAddress] = parsed.args;
+    return typeof sourceAddress === 'string' ? sourceAddress : null;
+  } catch {
+    return null;
+  }
+};
+
+/**
  * Parses the `execute(bytes32, string, string, bytes)` calldata, extracts the
  * inner `payload`, strips its 4-byte function selector, and abi-decodes the
  * first argument as a string — which is the padded txId.
@@ -210,18 +248,6 @@ export type AlchemySubscriptionMessage = {
 };
 //#endregion
 
-export type RetryOptions = {
-  /** Maximum number of retry attempts */
-  limit: number;
-  /** Maximum delay between retries in milliseconds */
-  backoffLimit: number;
-};
-
-export const DEFAULT_RETRY_OPTIONS: RetryOptions = {
-  limit: 5,
-  backoffLimit: 3000,
-};
-
 /**
  * Fetch transaction receipt with retry logic for freshly mined transactions.
  * @param provider - The EVM RPC provider
@@ -236,7 +262,7 @@ export const fetchReceiptWithRetry = async (
   txHash: string,
   log: (...args: unknown[]) => void,
   retryOptions: RetryOptions = DEFAULT_RETRY_OPTIONS,
-  setTimeout: typeof globalThis.setTimeout = globalThis.setTimeout,
+  setTimeout: typeof globalThis.setTimeout,
 ) => {
   const { limit, backoffLimit } = retryOptions;
   let receipt = await provider.getTransactionReceipt(txHash);
@@ -267,16 +293,41 @@ export const fetchReceiptWithRetry = async (
 const waitForFinalConfirmations = async (
   txHash: string,
   confirmations: number,
+  chainId: CaipChainId,
   provider: EvmRpc,
   log: (...args: unknown[]) => void,
+  setTimeout: typeof globalThis.setTimeout,
+  signal?: AbortSignal,
 ): Promise<TransactionReceipt | null> => {
-  const receipt = await provider.waitForTransaction(txHash, confirmations);
+  const receipt = await waitForConfirmations({
+    provider,
+    txHash,
+    minConfirmations: confirmations,
+    meanBlockTimeMs: getBlockTimeMs(chainId),
+    setTimeout,
+    signal,
+    log,
+  });
   if (!receipt) {
     log(
       `Transaction ${txHash} not confirmed after waiting for ${confirmations} confirmations (possibly reorged out)`,
     );
   }
   return receipt;
+};
+
+export type HandleTxRevertOpts = {
+  receipt: TransactionReceipt;
+  txHash: string;
+  /** An optional string identifier for logging (e.g., "expectedAddr=0x123"). */
+  identifier?: string;
+  chainId: `${string}:${string}`;
+  signal?: AbortSignal;
+  powers: {
+    provider: EvmRpc;
+    log: (...args: unknown[]) => void;
+    setTimeout: typeof globalThis.setTimeout;
+  };
 };
 
 /**
@@ -286,50 +337,60 @@ const waitForFinalConfirmations = async (
  * This implements the finality protection pattern:
  * - Success (status 1): Return immediately without confirmations
  * - Failure (status 0): Wait for confirmations to ensure failure is permanent
- *
- * @param receipt - The transaction receipt to handle
- * @param txHash - Transaction hash for logging
- * @param identifier - A string identifier for logging (e.g., "txId=tx1" or "expectedAddr=0x123")
- * @param chainId - Chain ID to determine confirmation requirements
- * @param provider - EVM RPC provider for waiting for confirmations
- * @param log - Logging function
- * @returns Object with settled flag, success status, and transaction hash
  */
-export const handleTxRevert = async (
-  receipt: TransactionReceipt,
-  txHash: string,
-  identifier: string,
-  chainId: `${string}:${string}`,
-  provider: EvmRpc,
-  log: (...args: unknown[]) => void,
-): Promise<{ settled: true; txHash: string; success: boolean } | null> => {
+export const handleTxRevert = async ({
+  receipt,
+  txHash,
+  identifier,
+  chainId,
+  signal,
+  powers: { provider, log, setTimeout },
+}: HandleTxRevertOpts): Promise<{
+  settled: true;
+  txHash: string;
+  success: boolean;
+} | null> => {
   await null;
   // TODO(https://github.com/Agoric/agoric-private/issues/783): also wait for confirmations on success cases — a reorg can flip
   // success → failure just as it can flip failure → success.
-  if (receipt.status !== 0) return null;
+  if (receipt.status === 1) return null;
 
   const confirmations = getRevertConfirmationsRequired(chainId);
   const confirmedReceipt = await waitForFinalConfirmations(
     txHash,
     confirmations,
+    chainId,
     provider,
     log,
+    setTimeout,
+    signal,
   );
   if (!confirmedReceipt) return null;
 
   // Re-check status after confirmations in case of reorg
-  if (confirmedReceipt.status === 0) {
-    log(
-      `❌ REVERTED (${confirmations} confirmations): ${identifier} txHash=${txHash} block=${confirmedReceipt.blockNumber} - transaction failed`,
-    );
-    return { settled: true, txHash, success: false };
-  } else {
-    // Transaction was reorged and succeeded - treat as success
-    log(
-      `✅ SUCCESS (after reorg, ${confirmations} confirmations): ${identifier} txHash=${txHash} block=${confirmedReceipt.blockNumber}`,
-    );
-    return { settled: true, txHash, success: true };
-  }
+  const success = confirmedReceipt.status === 1;
+  const msgPrefix = success
+    ? `✅ SUCCESS (after reorg, ${confirmations} confirmations)`
+    : `❌ REVERTED (transaction failed, ${confirmations} confirmations)`;
+  const paddedIdentifier = identifier ? ` ${identifier}` : '';
+  log(
+    `${msgPrefix}:${paddedIdentifier} txHash=${txHash} block=${confirmedReceipt.blockNumber}`,
+  );
+  return { settled: true, txHash, success };
+};
+
+export type HandleOperationFailureOpts<T extends { success: boolean }> = {
+  eventLog: Log;
+  /** Filter to re-fetch the event after confirmations. */
+  logFilter: Filter;
+  parseEvent: (log: Log) => T;
+  chainId: CaipChainId;
+  signal?: AbortSignal;
+  powers: {
+    provider: EvmRpc;
+    log: (...args: unknown[]) => void;
+    setTimeout: typeof globalThis.setTimeout;
+  };
 };
 
 /**
@@ -339,33 +400,30 @@ export const handleTxRevert = async (
  * business logic failed (e.g., OperationResult event with success=false).
  * We wait for confirmations and re-verify the event to ensure the failure
  * is permanent before reporting it.
- *
- * @param eventLog - The event log containing the failure
- * @param filter - Filter to re-fetch the event after confirmations
- * @param parseEvent - Function to parse the event and return its success status
- * @param identifier - A string identifier for logging
- * @param chainId - Chain ID to determine confirmation requirements
- * @param provider - WebSocket provider for waiting for confirmations
- * @param log - Logging function
- * @returns Object with settled flag, success status, and transaction hash, or null if reorged
  */
-export const handleOperationFailure = async <T extends { success: boolean }>(
-  eventLog: Log,
-  filter: Filter,
-  parseEvent: (log: Log) => T,
-  identifier: string,
-  chainId: CaipChainId,
-  provider: EvmRpc,
-  log: (...args: unknown[]) => void,
-): Promise<{ settled: true; txHash: string; success: boolean } | null> => {
+export const handleOperationFailure = async <T extends { success: boolean }>({
+  eventLog,
+  logFilter,
+  parseEvent,
+  chainId,
+  signal,
+  powers: { provider, log, setTimeout },
+}: HandleOperationFailureOpts<T>): Promise<{
+  settled: true;
+  txHash: string;
+  success: boolean;
+} | null> => {
   const txHash = eventLog.transactionHash;
 
   const confirmations = getConfirmationsRequired(chainId);
   const confirmedReceipt = await waitForFinalConfirmations(
     txHash,
     confirmations,
+    chainId,
     provider,
     log,
+    setTimeout,
+    signal,
   );
   if (!confirmedReceipt) return null;
 
@@ -373,7 +431,7 @@ export const handleOperationFailure = async <T extends { success: boolean }>(
 
   // Fetch logs to verify the failure is still present
   const logsInBlock = await provider.getLogs({
-    ...filter,
+    ...logFilter,
     fromBlock: finalBlock,
     toBlock: finalBlock,
   });
@@ -382,7 +440,7 @@ export const handleOperationFailure = async <T extends { success: boolean }>(
 
   if (!confirmedLog) {
     log(
-      `Event not found after ${confirmations} confirmations (possibly reorged or tx reverted): ${identifier} txHash=${txHash}`,
+      `Event not found after ${confirmations} confirmations (possibly reorged or tx reverted): txHash=${txHash}`,
     );
     return null;
   }
@@ -391,13 +449,11 @@ export const handleOperationFailure = async <T extends { success: boolean }>(
 
   if (confirmedParsed.success) {
     log(
-      `✅ SUCCESS (after reorg, ${confirmations} confirmations): ${identifier} txHash=${txHash}`,
+      `✅ SUCCESS (after reorg, ${confirmations} confirmations): txHash=${txHash}`,
     );
     return { settled: true, txHash, success: true };
   }
 
-  log(
-    `❌ FAILURE (${confirmations} confirmations): ${identifier} txHash=${txHash}`,
-  );
+  log(`❌ FAILURE (${confirmations} confirmations): txHash=${txHash}`);
   return { settled: true, txHash, success: false };
 };

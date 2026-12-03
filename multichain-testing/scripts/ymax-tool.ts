@@ -11,7 +11,6 @@
  */
 import '@endo/init';
 
-import type { MovementDesc } from '@aglocal/portfolio-contract/src/type-guards-steps.ts';
 import {
   TargetAllocationShape,
   type OfferArgsFor,
@@ -60,7 +59,7 @@ import {
 import {
   getYmaxWitness,
   type TargetAllocation as Allocation,
-} from '@agoric/portfolio-api/src/evm-wallet/eip712-messages.ts';
+} from '@agoric/portfolio-api/src/evm-wallet/eip712-messages.js';
 import type { OfferStatus } from '@agoric/smart-wallet/src/offers.js';
 import { M } from '@agoric/store';
 import { SigningStargateClient } from '@cosmjs/stargate';
@@ -145,7 +144,9 @@ const parseTypedJSON = <T>(
   } catch (err) {
     throw makeError(err);
   }
-  return result;
+  // `mustMatch` narrows `result`, but inside this generic body TS keeps an
+  // `unknown extends T` conditional that doesn't collapse to `T`, so re-assert.
+  return result as T;
 };
 
 type PortfolioReadPublished = <P extends string>(
@@ -201,16 +202,16 @@ const openPositions = async (
     },
   };
 
-  // planner will supply remaining steps
-  const steps: MovementDesc[] = [
-    { src: '<Deposit>', dest: '+agoric', amount: give.Deposit },
-  ];
+  // Offers can't carry a plan: the planner supplies the deposit's steps, but
+  // only once a target allocation says where the deposit should go.
+  if (give.Deposit && !targetAllocation) {
+    throw Error('a target allocation is required to open with a deposit');
+  }
   const offerArgs: OfferArgsFor['openPortfolio'] = {
-    flow: steps,
     ...(targetAllocation && { targetAllocation }),
   };
 
-  trace(id, 'opening portfolio', proposal.give, steps);
+  trace(id, 'opening portfolio', proposal.give, offerArgs);
   const tx = await sig.sendBridgeAction(
     harden({
       method: 'executeOffer',

@@ -16,11 +16,22 @@ import type {
 } from '@aglocal/portfolio-contract/src/resolver/types.ts';
 import type { KVStore } from '@agoric/internal/src/kv-store.js';
 
-import type { WebSocketProvider } from 'ethers';
+import type { RunLimitedByKey } from './concurrency-limiter.ts';
+import {
+  deleteDerivedOutcome,
+  getDerivedOutcome,
+  getResolvedTx,
+  setDerivedOutcome,
+  setResolvedTx,
+} from './kv-store.ts';
 import { resolvePendingTx } from './resolver.ts';
-import { submitWithRetry } from './retry-settlement.ts';
+import { withRetriesForAlerting } from './retries.ts';
 import { waitForBlock, type EvmRpc } from './evm-scanner.ts';
-import type { MakeAbortController, UsdcAddresses } from './support.ts';
+import type {
+  MakeAbortController,
+  ReconnectingEvmProvider,
+  UsdcAddresses,
+} from './support.ts';
 import { lookBackCctp, watchCctpTransfer } from './watchers/cctp-watcher.ts';
 import { lookBackGmp, watchGmp } from './watchers/gmp-watcher.ts';
 import {
@@ -31,7 +42,10 @@ import {
   watchOperationResult,
   lookBackOperationResult,
 } from './watchers/operation-watcher.ts';
+import { WatcherTransportError } from './watchers/watcher-utils.ts';
 import type { YdsNotifier } from './yds-notifier.ts';
+
+export const LOOKBACK_RPC_CONCURRENCY = 6;
 
 export type EvmChain = keyof typeof AxelarChain;
 
@@ -49,16 +63,21 @@ export type EvmContext = {
   usdcAddresses: UsdcAddresses['mainnet' | 'testnet'];
   // XXX eliminate evmProviders from EvmContext and use retryProviders for the
   // balance-checking path too.
-  evmProviders: Record<CaipChainId, WebSocketProvider>;
+  evmProviders: Record<CaipChainId, ReconnectingEvmProvider>;
   retryProviders: Record<CaipChainId, EvmRpc>;
   signingSmartWalletKit: SigningSmartWalletKit;
+  /** Used to generate unique suffixes in agoric Smart Wallet OfferSpec ids. */
+  makeNonce: () => string;
   fetch: typeof fetch;
   setTimeout: typeof globalThis.setTimeout;
+  /** Prefer monotonicity (e.g., `performance.now` rather than `Date.now`). */
   now: () => number;
   kvStore: KVStore;
   makeAbortController: MakeAbortController;
   axelarApiUrl: string;
   ydsNotifier?: YdsNotifier;
+  pendingTxSettlementPromises?: Map<TxId, Promise<void>>;
+  runLookbackScan: RunLimitedByKey<EvmRpc>;
 };
 
 export type GmpTransfer = {
@@ -84,19 +103,88 @@ type LookBackWatchOpts = {
 };
 type WatchOpts = LiveWatchOpts | LookBackWatchOpts;
 
-export type PendingTxMonitor<
-  T extends PendingTx = PendingTx,
-  C = EvmContext,
-> = {
+export type PendingTxMonitor<T extends PendingTx = PendingTx> = {
   watch: (
-    ctx: C,
+    ctx: EvmContext,
     tx: T,
     log: (...args: unknown[]) => void,
     opts: WatchOpts,
   ) => Promise<void>;
 };
 
-const cctpMonitor: PendingTxMonitor<CctpTx, EvmContext> = {
+/**
+ * Settle a watcher's outcome on-chain and notify YDS.
+ *
+ * Persists the derived outcome to the kv store BEFORE attempting submission,
+ * so a restart during a stuck submission can skip the (expensive) watcher
+ * next time and just retry the submit. Clears the derived-outcome entry once
+ * the on-chain settlement confirms.
+ */
+export const settleWatcherResult = async (
+  ctx: EvmContext,
+  txId: TxId,
+  result: WatcherResult,
+  label: string,
+  log: (...args: unknown[]) => void,
+  signal?: AbortSignal,
+): Promise<void> => {
+  await null;
+  if (!result.settled) return;
+
+  const logPrefix = `[${txId}]`;
+  const status = result.success !== false ? TxStatus.SUCCESS : TxStatus.FAILED;
+  if (getResolvedTx(ctx.kvStore, txId) !== undefined) {
+    log(`${logPrefix} ${label} settlement already resolved; skipping`);
+    return;
+  }
+  const { pendingTxSettlementPromises } = ctx;
+  const existingSettlementP = pendingTxSettlementPromises?.get(txId);
+  if (existingSettlementP) {
+    log(`${logPrefix} ${label} settlement already in progress; skipping`);
+    await existingSettlementP;
+    return;
+  }
+
+  const settlementP = (async () => {
+    setDerivedOutcome(ctx.kvStore, txId, { status, txHash: result.txHash });
+
+    const submitted = await withRetriesForAlerting(
+      `${logPrefix} ${label} settlement`,
+      () =>
+        resolvePendingTx({
+          signingSmartWalletKit: ctx.signingSmartWalletKit,
+          makeNonce: ctx.makeNonce,
+          txId,
+          status,
+        }),
+      {
+        log,
+        setTimeout: ctx.setTimeout,
+        now: ctx.now,
+        alertingPrefix: `[${PendingTxCode.RESOLVER_SETTLEMENT_FAILED}]`,
+        signal,
+      },
+    );
+    if (submitted !== undefined) {
+      setResolvedTx(ctx.kvStore, txId, status);
+      deleteDerivedOutcome(ctx.kvStore, txId);
+    }
+
+    if (result.txHash) {
+      await ctx.ydsNotifier?.notifySettlement(txId, result.txHash);
+    }
+  })();
+  pendingTxSettlementPromises?.set(txId, settlementP);
+  try {
+    await settlementP;
+  } finally {
+    if (pendingTxSettlementPromises?.get(txId) === settlementP) {
+      pendingTxSettlementPromises.delete(txId);
+    }
+  }
+};
+
+const cctpMonitor: PendingTxMonitor<CctpTx> = {
   watch: async (ctx, tx, log, opts) => {
     await null;
 
@@ -126,66 +214,66 @@ const cctpMonitor: PendingTxMonitor<CctpTx, EvmContext> = {
       toAddress: accountAddress as `0x${string}`,
       expectedAmount: amount,
       provider: rpc,
+      chainId: caipId,
       log: (msg, ...args) => log(logPrefix, msg, ...args),
     };
 
     let transferResult: WatcherResult | undefined;
+    const getLiveResult = (signal?: AbortSignal) =>
+      watchCctpTransfer({
+        ...watchArgs,
+        timeoutMs: opts.timeoutMs,
+        setTimeout: ctx.setTimeout,
+        signal,
+        kvStore: ctx.kvStore,
+        txId,
+      });
 
     if (opts.mode === 'live') {
-      transferResult = await watchCctpTransfer({
-        ...watchArgs,
-        timeoutMs: opts.timeoutMs,
-        signal: opts.signal,
-        kvStore: ctx.kvStore,
-        txId,
-      });
+      transferResult = await getLiveResult(opts.signal);
     } else {
       // Lookback mode with concurrent live watching
+      const abortController = ctx.makeAbortController(undefined, [opts.signal]);
+      const finish = (reason: string) => {
+        log(reason);
+        abortController.abort(reason);
+      };
+
       // Start live mode now in case the txId has not yet appeared
-      const abortController = ctx.makeAbortController(
-        undefined,
-        opts.signal ? [opts.signal] : undefined,
+      const liveResultP = liveWatchWithRetry(
+        () => getLiveResult(abortController.signal),
+        {
+          makeAbortController: ctx.makeAbortController,
+          signal: abortController.signal,
+          log: (msg, ...args) => log(`${logPrefix} ${msg}`, ...args),
+        },
+        err => log(`${logPrefix} Live watcher failed:`, err),
       );
-
-      const liveResultP = watchCctpTransfer({
-        ...watchArgs,
-        timeoutMs: opts.timeoutMs,
-        signal: abortController.signal,
-        kvStore: ctx.kvStore,
-        txId,
+      void liveResultP.then(result => {
+        if (result.settled) finish(`${logPrefix} Live mode completed`);
       });
-      void liveResultP
-        .then(result => {
-          if (result.settled) {
-            log(`${logPrefix} Live mode completed`);
-            abortController.abort();
-          }
-        })
-        .catch(e => log(`${logPrefix} Live watcher failed:`, e));
 
-      await null;
       // Wait for at least one block to ensure overlap between lookback and live mode
+      await null;
       const currentBlock = await rpc.getBlockNumber();
       await waitForBlock(rpc, currentBlock + 1);
 
-      // Scan historical blocks
-      transferResult = await lookBackCctp({
-        ...watchArgs,
-        publishTimeMs: opts.publishTimeMs,
-        chainId: caipId,
-        setTimeout: ctx.setTimeout,
-        signal: abortController.signal,
-        kvStore: ctx.kvStore,
-        txId,
-      });
+      transferResult = await ctx.runLookbackScan(rpc, () =>
+        abortController.signal.aborted
+          ? Promise.resolve({ settled: false })
+          : lookBackCctp({
+              ...watchArgs,
+              publishTimeMs: opts.publishTimeMs,
+              setTimeout: ctx.setTimeout,
+              signal: abortController.signal,
+              kvStore: ctx.kvStore,
+              txId,
+            }),
+      );
 
       if (transferResult.settled) {
-        // Found in lookback, cancel live mode
-        const reason = `${logPrefix} Lookback found transaction`;
-        log(reason);
-        abortController.abort(reason);
+        finish(`${logPrefix} Lookback found transaction`);
       } else {
-        // Not found in lookback, rely on live mode
         log(
           `${logPrefix} Lookback completed without finding transaction, waiting for live mode`,
         );
@@ -197,37 +285,20 @@ const cctpMonitor: PendingTxMonitor<CctpTx, EvmContext> = {
       return;
     }
 
-    if (transferResult.settled) {
-      await submitWithRetry(
-        `${logPrefix} CCTP settlement`,
-        () =>
-          resolvePendingTx({
-            signingSmartWalletKit: ctx.signingSmartWalletKit,
-            txId,
-            status:
-              transferResult.success !== false
-                ? TxStatus.SUCCESS
-                : TxStatus.FAILED,
-          }),
-        {
-          log,
-          setTimeout: ctx.setTimeout,
-          now: ctx.now,
-          errorCode: PendingTxCode.RESOLVER_SETTLEMENT_FAILED,
-          signal: opts.signal,
-        },
-      );
-    }
-
-    if (transferResult?.txHash) {
-      await ctx.ydsNotifier?.notifySettlement(txId, transferResult.txHash);
-    }
+    await settleWatcherResult(
+      ctx,
+      txId,
+      transferResult,
+      'CCTP',
+      log,
+      opts.signal,
+    );
 
     log(`${logPrefix} CCTP tx resolved`);
   },
 };
 
-const gmpMonitor: PendingTxMonitor<GmpTx, EvmContext> = {
+const gmpMonitor: PendingTxMonitor<GmpTx> = {
   watch: async (ctx, tx, log, opts) => {
     await null;
 
@@ -263,69 +334,61 @@ const gmpMonitor: PendingTxMonitor<GmpTx, EvmContext> = {
     };
 
     let transferResult: GmpWatcherResult | undefined;
+    const getLiveResult = (signal?: AbortSignal) =>
+      watchGmp({
+        ...watchArgs,
+        timeoutMs: opts.timeoutMs,
+        signal,
+        kvStore: ctx.kvStore,
+        makeAbortController: ctx.makeAbortController,
+      });
 
     if (opts.mode === 'live') {
-      transferResult = await watchGmp({
-        ...watchArgs,
-        timeoutMs: opts.timeoutMs,
-        signal: opts.signal,
-        kvStore: ctx.kvStore,
-        makeAbortController: ctx.makeAbortController,
-      });
+      transferResult = await getLiveResult(opts.signal);
     } else {
       // Lookback mode with concurrent live watching
-      // Start live mode now in case the txId has not yet appeared
-      const abortController = ctx.makeAbortController(
-        undefined,
-        opts.signal ? [opts.signal] : undefined,
-      );
+      const abortController = ctx.makeAbortController(undefined, [opts.signal]);
+      const finish = (reason: string) => {
+        log(reason);
+        abortController.abort(reason);
+      };
 
-      const liveResultP = watchGmp({
-        ...watchArgs,
-        timeoutMs: opts.timeoutMs,
-        signal: abortController.signal,
-        kvStore: ctx.kvStore,
-        makeAbortController: ctx.makeAbortController,
+      // Start live mode now in case the txId has not yet appeared
+      const liveResultP = liveWatchWithRetry(
+        () => getLiveResult(abortController.signal),
+        {
+          makeAbortController: ctx.makeAbortController,
+          signal: abortController.signal,
+          log: (msg, ...args) => log(`${logPrefix} ${msg}`, ...args),
+        },
+        err => log(`${logPrefix} Live watcher failed:`, err),
+      );
+      void liveResultP.then(result => {
+        if (result.settled) finish(`${logPrefix} Live mode completed`);
       });
 
-      // Attach handler to abort lookback if live mode completes first with
-      // a definitive result. This handler does NOT resolve the transaction -
-      // resolution happens once at the end to prevent duplicate resolutions.
-      void liveResultP
-        .then(result => {
-          if (result.settled) {
-            const reason = `${logPrefix} Live mode completed`;
-            log(reason);
-            abortController.abort(reason);
-          }
-        })
-        .catch(e => log(`${logPrefix} Live watcher failed:`, e));
-
-      await null;
       // Wait for at least one block to ensure overlap between lookback and live mode
+      await null;
       const currentBlock = await rpc.getBlockNumber();
       await waitForBlock(rpc, currentBlock + 1);
 
-      // Scan historical blocks
-      const lookBackResult = await lookBackGmp({
-        ...watchArgs,
-        publishTimeMs: opts.publishTimeMs,
-        chainId: caipId,
-        setTimeout: ctx.setTimeout,
-        signal: abortController.signal,
-        kvStore: ctx.kvStore,
-        makeAbortController: ctx.makeAbortController,
-      });
+      transferResult = await ctx.runLookbackScan(rpc, () =>
+        abortController.signal.aborted
+          ? Promise.resolve({ settled: false })
+          : lookBackGmp({
+              ...watchArgs,
+              publishTimeMs: opts.publishTimeMs,
+              chainId: caipId,
+              setTimeout: ctx.setTimeout,
+              signal: abortController.signal,
+              kvStore: ctx.kvStore,
+              makeAbortController: ctx.makeAbortController,
+            }),
+      );
 
-      // Determine which result to use based on what completed successfully
-      if (lookBackResult.settled) {
-        // Found in lookback, cancel live mode
-        transferResult = lookBackResult;
-        const reason = `${logPrefix} Lookback found transaction`;
-        log(reason);
-        abortController.abort(reason);
+      if (transferResult.settled) {
+        finish(`${logPrefix} Lookback found transaction`);
       } else {
-        // Not found in lookback, rely on live mode
         log(
           `${logPrefix} Lookback completed without finding transaction, waiting for live mode`,
         );
@@ -337,37 +400,20 @@ const gmpMonitor: PendingTxMonitor<GmpTx, EvmContext> = {
       return;
     }
 
-    if (transferResult.settled) {
-      await submitWithRetry(
-        `${logPrefix} GMP settlement`,
-        () =>
-          resolvePendingTx({
-            signingSmartWalletKit: ctx.signingSmartWalletKit,
-            txId,
-            status:
-              transferResult.success !== false
-                ? TxStatus.SUCCESS
-                : TxStatus.FAILED,
-          }),
-        {
-          log,
-          setTimeout: ctx.setTimeout,
-          now: ctx.now,
-          errorCode: PendingTxCode.RESOLVER_SETTLEMENT_FAILED,
-          signal: opts.signal,
-        },
-      );
-    }
-
-    if (transferResult?.txHash) {
-      await ctx.ydsNotifier?.notifySettlement(txId, transferResult.txHash);
-    }
+    await settleWatcherResult(
+      ctx,
+      txId,
+      transferResult,
+      'GMP',
+      log,
+      opts.signal,
+    );
 
     log(`${logPrefix} GMP tx resolved`);
   },
 };
 
-const makeAccountMonitor: PendingTxMonitor<MakeAccountTx, EvmContext> = {
+const makeAccountMonitor: PendingTxMonitor<MakeAccountTx> = {
   watch: async (ctx, tx, log, opts) => {
     await null;
 
@@ -422,54 +468,60 @@ const makeAccountMonitor: PendingTxMonitor<MakeAccountTx, EvmContext> = {
     };
 
     let walletResult: WatcherResult | undefined;
+    const getLiveResult = (signal?: AbortSignal) =>
+      watchSmartWalletTx({
+        ...watchArgs,
+        timeoutMs: opts.timeoutMs,
+        signal,
+        txId,
+      });
 
     if (opts.mode === 'live') {
-      walletResult = await watchSmartWalletTx({
-        ...watchArgs,
-        timeoutMs: opts.timeoutMs,
-        signal: opts.signal,
-        txId,
-      });
+      walletResult = await getLiveResult(opts.signal);
     } else {
-      const abortController = ctx.makeAbortController(
-        undefined,
-        opts.signal ? [opts.signal] : undefined,
+      // Lookback mode with concurrent live watching
+      const abortController = ctx.makeAbortController(undefined, [opts.signal]);
+      const finish = (reason: string) => {
+        log(reason);
+        abortController.abort(reason);
+      };
+
+      // Start live mode now in case the txId has not yet appeared
+      const liveResultP = liveWatchWithRetry(
+        () => getLiveResult(abortController.signal),
+        {
+          makeAbortController: ctx.makeAbortController,
+          signal: abortController.signal,
+          log: (msg, ...args) => log(`${logPrefix} ${msg}`, ...args),
+        },
+        err => log(`${logPrefix} Live watcher failed:`, err),
       );
-
-      const liveResultP = watchSmartWalletTx({
-        ...watchArgs,
-        timeoutMs: opts.timeoutMs,
-        signal: abortController.signal,
-        txId,
+      void liveResultP.then(result => {
+        if (result.settled) finish(`${logPrefix} Live mode completed`);
       });
-      void liveResultP
-        .then(result => {
-          if (result.settled) {
-            log(`${logPrefix} Live mode completed`);
-            abortController.abort();
-          }
-        })
-        .catch(e => log(`${logPrefix} Live watcher failed:`, e));
 
+      // Wait for at least one block to ensure overlap between lookback and live mode
       await null;
-
       const currentBlock = await rpc.getBlockNumber();
       await waitForBlock(rpc, currentBlock + 1);
 
-      walletResult = await lookBackSmartWalletTx({
-        ...watchArgs,
-        kvStore: ctx.kvStore,
-        txId,
-        publishTimeMs: opts.publishTimeMs,
-        chainId: caipId,
-        setTimeout: ctx.setTimeout,
-        signal: abortController.signal,
-        makeAbortController: ctx.makeAbortController,
-      });
+      walletResult = await ctx.runLookbackScan(rpc, () =>
+        abortController.signal.aborted
+          ? Promise.resolve({ settled: false })
+          : lookBackSmartWalletTx({
+              ...watchArgs,
+              kvStore: ctx.kvStore,
+              txId,
+              publishTimeMs: opts.publishTimeMs,
+              chainId: caipId,
+              setTimeout: ctx.setTimeout,
+              signal: abortController.signal,
+              makeAbortController: ctx.makeAbortController,
+            }),
+      );
 
       if (walletResult.settled) {
-        log(`${logPrefix} Lookback found wallet creation`);
-        abortController.abort();
+        finish(`${logPrefix} Lookback found wallet creation`);
       } else {
         log(
           `${logPrefix} Lookback completed without finding wallet creation, waiting for live mode`,
@@ -482,37 +534,20 @@ const makeAccountMonitor: PendingTxMonitor<MakeAccountTx, EvmContext> = {
       return;
     }
 
-    if (walletResult.settled) {
-      await submitWithRetry(
-        `${logPrefix} MAKE_ACCOUNT settlement`,
-        () =>
-          resolvePendingTx({
-            signingSmartWalletKit: ctx.signingSmartWalletKit,
-            txId,
-            status:
-              walletResult.success !== false
-                ? TxStatus.SUCCESS
-                : TxStatus.FAILED,
-          }),
-        {
-          log,
-          setTimeout: ctx.setTimeout,
-          now: ctx.now,
-          errorCode: PendingTxCode.RESOLVER_SETTLEMENT_FAILED,
-          signal: opts.signal,
-        },
-      );
-    }
-
-    if (walletResult?.txHash) {
-      await ctx.ydsNotifier?.notifySettlement(txId, walletResult.txHash);
-    }
+    await settleWatcherResult(
+      ctx,
+      txId,
+      walletResult,
+      'MAKE_ACCOUNT',
+      log,
+      opts.signal,
+    );
 
     log(`${logPrefix} MAKE_ACCOUNT tx resolved`);
   },
 };
 
-const routedGmpMonitor: PendingTxMonitor<RoutedGmpTx, EvmContext> = {
+const routedGmpMonitor: PendingTxMonitor<RoutedGmpTx> = {
   watch: async (ctx, tx, log, opts) => {
     await null;
 
@@ -552,55 +587,56 @@ const routedGmpMonitor: PendingTxMonitor<RoutedGmpTx, EvmContext> = {
     };
 
     let transferResult: WatcherResult | undefined;
+    const getLiveResult = (signal?: AbortSignal) =>
+      watchOperationResult({
+        ...watchArgs,
+        timeoutMs: opts.timeoutMs,
+        signal,
+      });
 
     if (opts.mode === 'live') {
-      transferResult = await watchOperationResult({
-        ...watchArgs,
-        timeoutMs: opts.timeoutMs,
-        signal: opts.signal,
-      });
+      transferResult = await getLiveResult(opts.signal);
     } else {
       // Lookback mode with concurrent live watching
-      const abortController = ctx.makeAbortController(
-        undefined,
-        opts.signal ? [opts.signal] : undefined,
-      );
+      const abortController = ctx.makeAbortController(undefined, [opts.signal]);
+      const finish = (reason: string) => {
+        log(reason);
+        abortController.abort(reason);
+      };
 
-      const liveResultP = watchOperationResult({
-        ...watchArgs,
-        timeoutMs: opts.timeoutMs,
-        signal: abortController.signal,
+      // Start live mode now in case the txId has not yet appeared
+      const liveResultP = liveWatchWithRetry(
+        () => getLiveResult(abortController.signal),
+        {
+          makeAbortController: ctx.makeAbortController,
+          signal: abortController.signal,
+          log: (msg, ...args) => log(`${logPrefix} ${msg}`, ...args),
+        },
+        err => log(`${logPrefix} Live watcher failed:`, err),
+      );
+      void liveResultP.then(result => {
+        if (result.settled) finish(`${logPrefix} Live mode completed`);
       });
 
-      void liveResultP
-        .then(result => {
-          if (result.settled) {
-            const reason = `${logPrefix} Live mode completed`;
-            log(reason);
-            abortController.abort(reason);
-          }
-        })
-        .catch(e => log(`${logPrefix} Live watcher failed:`, e));
-
-      await null;
       // Wait for at least one block to ensure overlap between lookback and live mode
+      await null;
       const currentBlock = await rpc.getBlockNumber();
       await waitForBlock(rpc, currentBlock + 1);
 
-      // Scan historical blocks
-      const lookBackResult = await lookBackOperationResult({
-        ...watchArgs,
-        publishTimeMs: opts.publishTimeMs,
-        signal: abortController.signal,
-        setTimeout: ctx.setTimeout,
-        makeAbortController: ctx.makeAbortController,
-      });
+      transferResult = await ctx.runLookbackScan(rpc, () =>
+        abortController.signal.aborted
+          ? Promise.resolve({ settled: false })
+          : lookBackOperationResult({
+              ...watchArgs,
+              publishTimeMs: opts.publishTimeMs,
+              signal: abortController.signal,
+              setTimeout: ctx.setTimeout,
+              makeAbortController: ctx.makeAbortController,
+            }),
+      );
 
-      if (lookBackResult.settled) {
-        transferResult = lookBackResult;
-        const reason = `${logPrefix} Lookback found transaction`;
-        log(reason);
-        abortController.abort(reason);
+      if (transferResult.settled) {
+        finish(`${logPrefix} Lookback found transaction`);
       } else {
         log(
           `${logPrefix} Lookback completed without finding transaction, waiting for live mode`,
@@ -613,31 +649,14 @@ const routedGmpMonitor: PendingTxMonitor<RoutedGmpTx, EvmContext> = {
       return;
     }
 
-    if (transferResult.settled) {
-      await submitWithRetry(
-        `${logPrefix} ROUTED_GMP settlement`,
-        () =>
-          resolvePendingTx({
-            signingSmartWalletKit: ctx.signingSmartWalletKit,
-            txId,
-            status:
-              transferResult.success !== false
-                ? TxStatus.SUCCESS
-                : TxStatus.FAILED,
-          }),
-        {
-          log,
-          setTimeout: ctx.setTimeout,
-          now: ctx.now,
-          errorCode: PendingTxCode.RESOLVER_SETTLEMENT_FAILED,
-          signal: opts.signal,
-        },
-      );
-    }
-
-    if (transferResult?.txHash) {
-      await ctx.ydsNotifier?.notifySettlement(txId, transferResult.txHash);
-    }
+    await settleWatcherResult(
+      ctx,
+      txId,
+      transferResult,
+      'ROUTED_GMP',
+      log,
+      opts.signal,
+    );
 
     log(`${logPrefix} ROUTED_GMP watch completed`);
   },
@@ -650,10 +669,7 @@ const ibcFromAgoricMonitor: PendingTxMonitor = {
   },
 };
 
-const MONITORS = new Map<
-  TxType,
-  PendingTxMonitor<PendingTx, EvmContext> | null
->([
+const MONITORS = new Map<TxType, PendingTxMonitor<PendingTx> | null>([
   [TxType.CCTP_TO_EVM, cctpMonitor],
   [TxType.GMP, gmpMonitor],
   [TxType.ROUTED_GMP, routedGmpMonitor],
@@ -689,6 +705,72 @@ export const PendingTxCode = {
 } as const;
 
 export const TX_TIMEOUT_MS = 30 * 60 * 1000; // 30 min
+
+export const TRANSPORT_RETRY_LIMIT = 5;
+export const TRANSPORT_RETRY_INITIAL_MS = 1_000;
+export const TRANSPORT_RETRY_MAX_MS = 60_000;
+
+type TransportRetryOpts = {
+  makeAbortController: MakeAbortController;
+  signal?: AbortSignal;
+  log?: (...args: unknown[]) => void;
+  limit?: number;
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+};
+
+export const watchWithRetry = async <T>(
+  runWatch: () => Promise<T>,
+  {
+    makeAbortController,
+    signal,
+    log = () => {},
+    limit = TRANSPORT_RETRY_LIMIT,
+    initialDelayMs = TRANSPORT_RETRY_INITIAL_MS,
+    maxDelayMs = TRANSPORT_RETRY_MAX_MS,
+  }: TransportRetryOpts,
+): Promise<T | undefined> => {
+  await null;
+  let attempt = 0;
+  while (true) {
+    try {
+      return await runWatch();
+    } catch (err) {
+      if (signal?.aborted) return undefined;
+      if (!(err instanceof WatcherTransportError) || attempt >= limit) {
+        throw err;
+      }
+      const delay = Math.min(initialDelayMs * 2 ** attempt, maxDelayMs);
+      attempt += 1;
+      log(
+        `⚠️  Watcher transport failure (attempt ${attempt}/${limit}), retrying in ${delay}ms`,
+        err,
+      );
+      await makeAbortController(delay, [signal]).abortedP;
+      if (signal?.aborted) return undefined;
+    }
+  }
+};
+
+/**
+ * Wrap a watcher invocation with transport-failure retry, smoothing the result
+ * so the returned promise always resolves with a `WatcherResult`. Used by
+ * lookback monitors to keep the concurrent live arm restartable on transient
+ * WebSocket failures without bubbling errors out of the parent watch.
+ */
+const liveWatchWithRetry = <R extends WatcherResult>(
+  runWatch: () => Promise<R>,
+  opts: TransportRetryOpts,
+  onFailure: (err: unknown) => void,
+): Promise<R | WatcherResult> =>
+  watchWithRetry(runWatch, opts).then(
+    result => result ?? { settled: false },
+    err => {
+      onFailure(err);
+      return { settled: false };
+    },
+  );
+
 export const handlePendingTx = async (
   tx: PendingTx,
   {
@@ -697,11 +779,33 @@ export const handlePendingTx = async (
     timeoutMs = TX_TIMEOUT_MS,
     txTimestampMs,
     signal,
-    ...evmCtx
+    ...watchCtx
   }: HandlePendingTxOpts,
 ) => {
   await null;
   const logPrefix = `[${tx.txId}]`;
+
+  // Fast path: if a prior watcher derived an outcome but the on-chain
+  // submission never confirmed, skip the watcher and just retry the submit.
+  const cached = getDerivedOutcome(watchCtx.kvStore, tx.txId);
+  if (cached) {
+    log(
+      `${logPrefix} reusing cached outcome ${cached.status}; skipping watcher`,
+    );
+    await settleWatcherResult(
+      watchCtx,
+      tx.txId,
+      {
+        settled: true,
+        success: cached.status === TxStatus.SUCCESS,
+        txHash: cached.txHash,
+      },
+      'cached-outcome',
+      (msg, ...args) => log(`${logPrefix} ${msg}`, ...args),
+      signal,
+    );
+    return;
+  }
 
   const monitor = MONITORS.get(tx.type);
   if (monitor === null) {
@@ -720,16 +824,21 @@ export const handlePendingTx = async (
   }
 
   const watchOpts: Omit<WatchOpts, 'mode'> = { timeoutMs, signal };
+  const runWatch = () =>
+    txTimestampMs
+      ? monitor.watch(watchCtx, tx, log, {
+          mode: 'lookback',
+          publishTimeMs: txTimestampMs,
+          ...watchOpts,
+        })
+      : monitor.watch(watchCtx, tx, log, { mode: 'live', ...watchOpts });
+
   try {
-    if (txTimestampMs) {
-      await monitor.watch(evmCtx, tx, log, {
-        mode: 'lookback',
-        publishTimeMs: txTimestampMs,
-        ...watchOpts,
-      });
-    } else {
-      await monitor.watch(evmCtx, tx, log, { mode: 'live', ...watchOpts });
-    }
+    await watchWithRetry(runWatch, {
+      makeAbortController: watchCtx.makeAbortController,
+      signal,
+      log: (msg, ...args) => log(`${logPrefix} ${msg}`, ...args),
+    });
   } catch (err) {
     const mode = txTimestampMs ? 'with lookback' : 'in live mode';
     error(`🚨 Failed to process pending tx ${tx.txId} ${mode}`, err);

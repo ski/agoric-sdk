@@ -17,10 +17,6 @@ on:
     # We start a little earlier to give our build cache time to populate.
     - cron: '47 5 * * *'
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
   AGORIC_AVA_USE_TAP: true
   NODE_V8_COVERAGE: coverage
@@ -36,21 +32,28 @@ defaults:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-build-${{ matrix.node-version }}
+      cancel-in-progress: true
     strategy:
+      fail-fast: false
       matrix:
         node-version: ['node-new', 'node-old']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/restore-node
         with:
           node-version: ${{ matrix.node-version }}
 
   dependency-graph:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-dependency-graph
+      cancel-in-progress: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install graphviz
         run: sudo apt install -y graphviz
 
@@ -95,9 +98,12 @@ jobs:
   lint-primary:
     timeout-minutes: 45 # Since Node 22, it's sometimes longer than 20min
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-lint-primary
+      cancel-in-progress: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/restore-node
         with:
           node-version: 'node-new'
@@ -105,21 +111,27 @@ jobs:
       # Run ESLint once from the repo root so type-aware project state can be reused.
       - run: yarn lint:eslint --quiet
 
-      # XXX running tsc in every package is slow and redundant.
-      - run: yarn typecheck-all
+      # Type-check each package against its own tsconfig (tsgo via lint:types),
+      # resolving dependencies through node_modules entrypoints as a consumer
+      # would. Complements typecheck-all, which maps everything to source in
+      # one unified config.
+      - run: yarn typecheck-packages
 
       # multichain-testing is a standalone yarn project (not a workspace), so
-      # the root lint:eslint and typecheck-all don't cover it.
+      # the root lint:eslint and typecheck-packages don't cover it.
       - name: lint multichain-testing
         run: yarn install && yarn lint && yarn ava test/imports.test.ts
         working-directory: multichain-testing
 
   # A second job for what's not covered in primary
   lint-rest:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: build
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-lint-rest
+      cancel-in-progress: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/restore-node
         with:
           node-version: 'node-new'
@@ -146,23 +158,28 @@ jobs:
         run: yarn run build:submissions
         working-directory: a3p-integration
 
-      # run the typecheck-quick that local dev can rely on for fast feedback
-      - name: typecheck-quick
-        run: yarn typecheck-quick
+      # run the typecheck-all that local dev can rely on for fast feedback.
+      # Uses tsgo (TypeScript 7 native preview) over the unified
+      # tsconfig.check.json, so the repo stays green for the TS7 migration
+      # and cannot regress. (tsc 6 is used only for declaration emit, which
+      # the build and prepack steps exercise.)
+      - name: typecheck-all
+        run: yarn typecheck-all
 
       # Attempt the doc generation to catch build errors before
       # landing on master
       - name: build API docs
         run: yarn docs
-      - name: build API docs in markdown
-        run: yarn docs:markdown-for-agoric-documentation-repo
 
   # Build the package lockfiles, and check that they are clean.
   check-lockfiles:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: build
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-check-lockfiles
+      cancel-in-progress: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/restore-node
         with:
           node-version: 'node-new'
@@ -186,8 +203,12 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest-16core # avoid exit 129
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-test-quick-${{ matrix.engine }}
+      cancel-in-progress: true
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
     steps:
@@ -196,11 +217,19 @@ jobs:
         run: |
           echo "test=${{ matrix.engine == 'xs' && 'test:xs' || 'test' }}" >> $GITHUB_OUTPUT
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/restore-node
         with:
           node-version: ${{ matrix.engine }}
       # END-TEST-BOILERPLATE
+
+      # portfolio-deploy tests build agd on demand. Pin the Go version
+      # restore-golang uses, as agd's dependencies don't build with Go 1.26,
+      # the runner images' default since 2026-11-18.
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.24'
+          cache-dependency-path: golang/cosmos/go.sum
 
       # We run separate steps for each package, to make it easier to drill down
       # into errors. If we wanted to just run everything, run 'yarn test' from
@@ -213,9 +242,6 @@ jobs:
       - name: yarn test (access-token)
         if: (success() || failure())
         run: cd packages/access-token && yarn ${{ steps.vars.outputs.test }} | $TEST_COLLECT
-      - name: yarn test (benchmark)
-        if: (success() || failure())
-        run: cd packages/benchmark && yarn ${{ steps.vars.outputs.test }} | $TEST_COLLECT
       - name: yarn test (deployment)
         if: (success() || failure())
         run: cd packages/deployment && yarn ${{ steps.vars.outputs.test }} | $TEST_COLLECT
@@ -272,9 +298,6 @@ jobs:
         uses: ./.github/actions/notify-status
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
-          from: ${{ secrets.NOTIFY_EMAIL_FROM }}
-          to: ${{ secrets.NOTIFY_EMAIL_TO }}
-          password: ${{ secrets.NOTIFY_EMAIL_PASSWORD }}
       - uses: ./.github/actions/post-test
         if: (success() || failure())
         continue-on-error: true
@@ -284,13 +307,15 @@ jobs:
           gcp-credentials: ${{ secrets.GCP_CREDENTIALS }}
 
   # Verify that running `yarn codegen` in any package that defines it
-  # does not produce changes. Only runs on pull requests.
+  # does not produce changes.
   test-codegen:
-    if: github.event_name == 'pull_request'
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-test-codegen
+      cancel-in-progress: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: ./.github/actions/restore-node
         with:
@@ -305,12 +330,40 @@ jobs:
         shell: bash
         run: scripts/verify-codegen-idempotence.mjs
 
+  # Verify that every AVA snapshot's human-readable `.md` report still
+  # matches its binary `.snap` (the only thing AVA actually asserts
+  # against). A normal test run touches neither file, and even
+  # `--update-snapshots` only ever writes them together, so the two can
+  # only drift apart via a hand-edit or a mis-resolved merge/rebase on the
+  # `.md` -- something a plain `yarn test` will never catch. This
+  # regenerates the `.md` from the `.snap` and relies on the restore-node
+  # action's post-job git-status check to fail if anything changed.
+  test-snapshot-docs:
+    needs: build
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-test-snapshot-docs
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/restore-node
+        with:
+          node-version: 'node-new'
+
+      - name: Regenerate snapshot .md reports from .snap binaries
+        run: scripts/regenerate-snapshot-docs.mjs
+
   test-quick2:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-test-quick2-${{ matrix.engine }}
+      cancel-in-progress: true
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
     steps:
@@ -318,7 +371,7 @@ jobs:
         id: vars
         run: |
           echo "test=${{ matrix.engine == 'xs' && 'test:xs' || 'test' }}" >> $GITHUB_OUTPUT
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/restore-node
         with:
           node-version: ${{ matrix.engine }}
@@ -426,9 +479,6 @@ jobs:
         uses: ./.github/actions/notify-status
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
-          from: ${{ secrets.NOTIFY_EMAIL_FROM }}
-          to: ${{ secrets.NOTIFY_EMAIL_TO }}
-          password: ${{ secrets.NOTIFY_EMAIL_PASSWORD }}
       - uses: ./.github/actions/post-test
         if: (success() || failure())
         continue-on-error: true
@@ -443,8 +493,12 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-test-fast-usdc-deploy-${{ matrix.engine }}
+      cancel-in-progress: true
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in governance/package.json
         engine: ['node-new', 'node-old']
@@ -453,7 +507,7 @@ jobs:
         id: vars
         run: |
           echo "test=${{ matrix.engine == 'xs' && 'test:xs' || 'test' }}" >> $GITHUB_OUTPUT
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/restore-node
         with:
           node-version: ${{ matrix.engine }}
@@ -466,9 +520,6 @@ jobs:
         uses: ./.github/actions/notify-status
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
-          from: ${{ secrets.NOTIFY_EMAIL_FROM }}
-          to: ${{ secrets.NOTIFY_EMAIL_TO }}
-          password: ${{ secrets.NOTIFY_EMAIL_PASSWORD }}
       - uses: ./.github/actions/post-test
         if: (success() || failure())
         continue-on-error: true
@@ -481,8 +532,12 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-test-governance-${{ matrix.engine }}
+      cancel-in-progress: true
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in governance/package.json
         engine: ['node-new', 'node-old']
@@ -491,7 +546,7 @@ jobs:
         id: vars
         run: |
           echo "test=${{ matrix.engine == 'xs' && 'test:xs' || 'test' }}" >> $GITHUB_OUTPUT
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/restore-node
         with:
           node-version: ${{ matrix.engine }}
@@ -504,9 +559,6 @@ jobs:
         uses: ./.github/actions/notify-status
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
-          from: ${{ secrets.NOTIFY_EMAIL_FROM }}
-          to: ${{ secrets.NOTIFY_EMAIL_TO }}
-          password: ${{ secrets.NOTIFY_EMAIL_PASSWORD }}
       - uses: ./.github/actions/post-test
         if: (success() || failure())
         continue-on-error: true
@@ -519,8 +571,12 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 40
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-test-portfolio-contract-${{ matrix.engine }}
+      cancel-in-progress: true
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in portfolio-contract/package.json
         engine: ['node-new', 'node-old']
@@ -529,7 +585,7 @@ jobs:
         id: vars
         run: |
           echo "test=${{ matrix.engine == 'xs' && 'test:xs' || 'test' }}" >> $GITHUB_OUTPUT
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/restore-node
         with:
           node-version: ${{ matrix.engine }}
@@ -542,9 +598,6 @@ jobs:
         uses: ./.github/actions/notify-status
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
-          from: ${{ secrets.NOTIFY_EMAIL_FROM }}
-          to: ${{ secrets.NOTIFY_EMAIL_TO }}
-          password: ${{ secrets.NOTIFY_EMAIL_PASSWORD }}
       - uses: ./.github/actions/post-test
         if: (success() || failure())
         continue-on-error: true
@@ -557,8 +610,12 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-test-solo-${{ matrix.engine }}
+      cancel-in-progress: true
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in solo/package.json
         engine: ['node-new', 'node-old']
@@ -567,11 +624,16 @@ jobs:
         id: vars
         run: |
           echo "test=${{ matrix.engine == 'xs' && 'test:xs' || 'test' }}" >> $GITHUB_OUTPUT
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/restore-node
         with:
           node-version: ${{ matrix.engine }}
       # END-TEST-BOILERPLATE
+      # solo tests build agd on demand; see test-quick.
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.24'
+          cache-dependency-path: golang/cosmos/go.sum
       - name: yarn test (solo)
         if: (success() || failure())
         run: cd packages/solo && yarn ${{ steps.vars.outputs.test }} | $TEST_COLLECT
@@ -580,9 +642,6 @@ jobs:
         uses: ./.github/actions/notify-status
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
-          from: ${{ secrets.NOTIFY_EMAIL_FROM }}
-          to: ${{ secrets.NOTIFY_EMAIL_TO }}
-          password: ${{ secrets.NOTIFY_EMAIL_PASSWORD }}
       - uses: ./.github/actions/post-test
         if: (success() || failure())
         continue-on-error: true
@@ -595,8 +654,12 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest-16core # avoid exit 129
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-test-cosmic-swingset-${{ matrix.engine }}
+      cancel-in-progress: true
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in cosmic-swingset/package.json
         engine: ['node-new', 'node-old', 'xs']
@@ -606,7 +669,7 @@ jobs:
         run: |
           echo "test=${{ matrix.engine == 'xs' && 'test:xs' || 'test' }}" >> $GITHUB_OUTPUT
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/restore-node
         with:
           node-version: ${{ matrix.engine }}
@@ -622,47 +685,6 @@ jobs:
         uses: ./.github/actions/notify-status
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
-          from: ${{ secrets.NOTIFY_EMAIL_FROM }}
-          to: ${{ secrets.NOTIFY_EMAIL_TO }}
-          password: ${{ secrets.NOTIFY_EMAIL_PASSWORD }}
-      - uses: ./.github/actions/post-test
-        if: (success() || failure())
-        continue-on-error: true
-        timeout-minutes: 4
-        with:
-          codecov-token: ${{ secrets.CODECOV_TOKEN }}
-          gcp-credentials: ${{ secrets.GCP_CREDENTIALS }}
-
-  test-inter-protocol:
-    # BEGIN-TEST-BOILERPLATE
-    timeout-minutes: 30
-    needs: build
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        # test:xs is noop in inter-protocol/package.json
-        engine: ['node-new', 'node-old']
-    steps:
-      - name: set vars
-        id: vars
-        run: |
-          echo "test=${{ matrix.engine == 'xs' && 'test:xs' || 'test' }}" >> $GITHUB_OUTPUT
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/restore-node
-        with:
-          node-version: ${{ matrix.engine }}
-      # END-TEST-BOILERPLATE
-      - name: yarn test (inter-protocol)
-        if: (success() || failure())
-        run: cd packages/inter-protocol && yarn ${{ steps.vars.outputs.test }} | $TEST_COLLECT
-      - name: notify on failure
-        if: failure() && github.event_name != 'pull_request'
-        uses: ./.github/actions/notify-status
-        with:
-          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
-          from: ${{ secrets.NOTIFY_EMAIL_FROM }}
-          to: ${{ secrets.NOTIFY_EMAIL_TO }}
-          password: ${{ secrets.NOTIFY_EMAIL_PASSWORD }}
       - uses: ./.github/actions/post-test
         if: (success() || failure())
         continue-on-error: true
@@ -675,8 +697,12 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 40
     needs: [build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-test-boot-${{ matrix.engine }}-${{ matrix.node_index }}-${{ matrix.total_nodes }}
+      cancel-in-progress: true
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
         # Run parallel testing jobs, each executing a subset.
@@ -690,7 +716,7 @@ jobs:
           echo "CI_NODE_INDEX=${{ matrix.node_index }}" >> $GITHUB_ENV
           echo "CI_NODE_TOTAL=${{ matrix.total_nodes }}" >> $GITHUB_ENV
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/restore-node
         with:
           node-version: ${{ matrix.engine }}
@@ -699,6 +725,14 @@ jobs:
         run: rm -rf packages/boot/test/cache/runutils/.ci-regenerated
       - name: Compute boot snapshot cache keys
         id: boot-snapshot-keys
+        env:
+          # Must match what `yarn ${{ steps.vars.outputs.test }}` below actually
+          # runs under: packages/boot's test:xs script sets this itself, and
+          # the fingerprint (via getSnapshotManagerType) depends on it. Left
+          # unset here, this step would always compute a 'local'-flavored key
+          # while the xs-worker test run always computes an 'xs-worker' one,
+          # guaranteeing every xs-engine cache lookup misses.
+          SWINGSET_WORKER_TYPE: ${{ matrix.engine == 'xs' && 'xs-worker' || '' }}
         run: |
           snapshot_keys="$(cd packages/boot && node --import ts-blank-space/register ./test/tools/create-runutils-snapshot.ts --cache-keys)"
           SNAPSHOT_KEYS="$snapshot_keys" BOOT_SNAPSHOT_CACHE_VERSION="$BOOT_SNAPSHOT_CACHE_VERSION" node <<'EOF' >> "$GITHUB_OUTPUT"
@@ -713,7 +747,7 @@ jobs:
           EOF
       - name: Restore demo-base snapshot cache
         id: demo_base_cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: packages/boot/test/cache/runutils/demo-base
           key: ${{ steps.boot-snapshot-keys.outputs.demo_base }}
@@ -721,7 +755,7 @@ jobs:
             boot-runutils-snapshot-demo-base-${{ env.BOOT_SNAPSHOT_CACHE_VERSION }}-
       - name: Restore main-vaults-base snapshot cache
         id: main_vaults_base_cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: packages/boot/test/cache/runutils/main-vaults-base
           key: ${{ steps.boot-snapshot-keys.outputs.main_vaults_base }}
@@ -729,7 +763,7 @@ jobs:
             boot-runutils-snapshot-main-vaults-base-${{ env.BOOT_SNAPSHOT_CACHE_VERSION }}-
       - name: Restore itest-vaults-base snapshot cache
         id: itest_vaults_base_cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: packages/boot/test/cache/runutils/itest-vaults-base
           key: ${{ steps.boot-snapshot-keys.outputs.itest_vaults_base }}
@@ -737,7 +771,7 @@ jobs:
             boot-runutils-snapshot-itest-vaults-base-${{ env.BOOT_SNAPSHOT_CACHE_VERSION }}-
       - name: Restore orchestration-base snapshot cache
         id: orchestration_base_cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: packages/boot/test/cache/runutils/orchestration-base
           key: ${{ steps.boot-snapshot-keys.outputs.orchestration_base }}
@@ -748,25 +782,25 @@ jobs:
         run: cd packages/boot && yarn ${{ steps.vars.outputs.test }} | $TEST_COLLECT
       - name: Save demo-base snapshot cache
         if: always() && steps.demo_base_cache.outputs.cache-hit != 'true' && hashFiles('packages/boot/test/cache/runutils/.ci-regenerated/demo-base') != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: packages/boot/test/cache/runutils/demo-base
           key: ${{ steps.boot-snapshot-keys.outputs.demo_base }}
       - name: Save main-vaults-base snapshot cache
         if: always() && steps.main_vaults_base_cache.outputs.cache-hit != 'true' && hashFiles('packages/boot/test/cache/runutils/.ci-regenerated/main-vaults-base') != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: packages/boot/test/cache/runutils/main-vaults-base
           key: ${{ steps.boot-snapshot-keys.outputs.main_vaults_base }}
       - name: Save itest-vaults-base snapshot cache
         if: always() && steps.itest_vaults_base_cache.outputs.cache-hit != 'true' && hashFiles('packages/boot/test/cache/runutils/.ci-regenerated/itest-vaults-base') != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: packages/boot/test/cache/runutils/itest-vaults-base
           key: ${{ steps.boot-snapshot-keys.outputs.itest_vaults_base }}
       - name: Save orchestration-base snapshot cache
         if: always() && steps.orchestration_base_cache.outputs.cache-hit != 'true' && hashFiles('packages/boot/test/cache/runutils/.ci-regenerated/orchestration-base') != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: packages/boot/test/cache/runutils/orchestration-base
           key: ${{ steps.boot-snapshot-keys.outputs.orchestration_base }}
@@ -775,9 +809,6 @@ jobs:
         uses: ./.github/actions/notify-status
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
-          from: ${{ secrets.NOTIFY_EMAIL_FROM }}
-          to: ${{ secrets.NOTIFY_EMAIL_TO }}
-          password: ${{ secrets.NOTIFY_EMAIL_PASSWORD }}
       - uses: ./.github/actions/post-test
         if: (success() || failure())
         continue-on-error: true
@@ -790,8 +821,12 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-test-swingset-${{ matrix.engine }}-${{ matrix.node_index }}-${{ matrix.total_nodes }}
+      cancel-in-progress: true
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
         # Run parallel testing jobs, each executing a subset.
@@ -805,7 +840,7 @@ jobs:
           echo "CI_NODE_INDEX=${{ matrix.node_index }}" >> $GITHUB_ENV
           echo "CI_NODE_TOTAL=${{ matrix.total_nodes }}" >> $GITHUB_ENV
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/restore-node
         with:
           node-version: ${{ matrix.engine }}
@@ -824,9 +859,6 @@ jobs:
         uses: ./.github/actions/notify-status
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
-          from: ${{ secrets.NOTIFY_EMAIL_FROM }}
-          to: ${{ secrets.NOTIFY_EMAIL_TO }}
-          password: ${{ secrets.NOTIFY_EMAIL_PASSWORD }}
       - uses: ./.github/actions/post-test
         if: (success() || failure())
         continue-on-error: true
@@ -839,8 +871,12 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-test-zoe-unit-${{ matrix.engine }}
+      cancel-in-progress: true
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
     steps:
@@ -851,7 +887,7 @@ jobs:
         run: |
           echo "test=${{ matrix.engine == 'xs' && 'test:xs-unit' || 'test:unit' }}" >> $GITHUB_OUTPUT
         # BEGIN-TEST-BOILERPLATE
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/restore-node
         with:
           node-version: ${{ matrix.engine }}
@@ -865,9 +901,6 @@ jobs:
         uses: ./.github/actions/notify-status
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
-          from: ${{ secrets.NOTIFY_EMAIL_FROM }}
-          to: ${{ secrets.NOTIFY_EMAIL_TO }}
-          password: ${{ secrets.NOTIFY_EMAIL_PASSWORD }}
       - uses: ./.github/actions/post-test
         if: (success() || failure())
         continue-on-error: true
@@ -880,8 +913,12 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-test-zoe-swingset-${{ matrix.engine }}
+      cancel-in-progress: true
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
     steps:
@@ -891,7 +928,7 @@ jobs:
         run: |
           echo "test=${{ matrix.engine == 'xs' && 'test:xs-worker' || 'test:swingset' }}" >> $GITHUB_OUTPUT
         # BEGIN-TEST-BOILERPLATE
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/restore-node
         with:
           node-version: ${{ matrix.engine }}
@@ -905,9 +942,6 @@ jobs:
         uses: ./.github/actions/notify-status
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
-          from: ${{ secrets.NOTIFY_EMAIL_FROM }}
-          to: ${{ secrets.NOTIFY_EMAIL_TO }}
-          password: ${{ secrets.NOTIFY_EMAIL_PASSWORD }}
       - uses: ./.github/actions/post-test
         if: (success() || failure())
         continue-on-error: true

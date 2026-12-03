@@ -1,4 +1,3 @@
-/* eslint-env node */
 // @ts-check
 
 import childProcessAmbient from 'node:child_process';
@@ -51,7 +50,7 @@ const resolveModuleSpecifier = (moduleSpecifier, paths) => {
 };
 
 /**
- * @param {FsPromises} fs
+ * @param {typeof FsPromises} fs
  * @param {string} filePath
  */
 const readJSONFile = async (fs, filePath) => {
@@ -101,7 +100,7 @@ const parseProposalParts = agoricRunOutput => {
 const resolveFromCwd = (filePath, cwd) => path.resolve(cwd, String(filePath));
 
 /**
- * @param {FsPromises} fs
+ * @param {typeof FsPromises} fs
  * @param {string} cwd
  * @param {string | number} filePath
  */
@@ -109,7 +108,7 @@ const readTextFromCwd = (fs, cwd, filePath) =>
   fs.readFile(resolveFromCwd(filePath, cwd), 'utf8');
 
 /**
- * @param {FsPromises} fs
+ * @param {typeof FsPromises} fs
  * @param {string} cwd
  * @param {string | number} filePath
  */
@@ -153,66 +152,7 @@ const materializeFromRecords = (records, resolvedBuilderPath, cwd) => {
 };
 
 /**
- * @param {FsPromises} fs
- * @param {string} outputDir
- * @param {string} resolvedBuilderPath
- */
-const readProposalMaterialsFromPlans = async (
-  fs,
-  outputDir,
-  resolvedBuilderPath,
-) => {
-  const files = await fs.readdir(outputDir);
-  const planFiles = files.filter(f => f.endsWith('-plan.json')).sort();
-
-  // TODO: Replace this with metadata capture during writeCoreEval execution.
-  if (!planFiles.length) {
-    throw Error(`No core-eval plan files found in ${outputDir}`);
-  }
-
-  const dependencySet = new Set([resolvedBuilderPath]);
-
-  /** @type {CoreEvalSDKType[]} */
-  const evals = [];
-  /** @type {EndoZipBase64Bundle[]} */
-  const bundles = [];
-
-  for (const planFile of planFiles) {
-    /**
-     * @type {{
-     *   permit: string;
-     *   script: string;
-     *   bundles: Array<{ entrypoint: string; fileName: string }>;
-     * }}
-     */
-    const plan = await readJSONFile(fs, path.join(outputDir, planFile));
-
-    const [jsonPermits, jsCode] = await Promise.all([
-      readTextFromCwd(fs, outputDir, plan.permit),
-      readTextFromCwd(fs, outputDir, plan.script),
-    ]);
-    evals.push({ json_permits: jsonPermits, js_code: jsCode });
-
-    for (const bundleInfo of plan.bundles) {
-      bundles.push(await readJSONFromCwd(fs, outputDir, bundleInfo.fileName));
-
-      const resolvedEntrypoint = resolveModuleSpecifier(bundleInfo.entrypoint, [
-        path.dirname(resolvedBuilderPath),
-        outputDir,
-      ]);
-      dependencySet.add(resolvedEntrypoint);
-    }
-  }
-
-  return harden({
-    evals,
-    bundles,
-    dependencies: [...dependencySet].sort(),
-  });
-};
-
-/**
- * @param {{ fs: FsPromises; cwd: string; }} param0
+ * @param {{ fs: typeof FsPromises; cwd: string; }} param0
  */
 const makeScopedWriteFile = ({ fs, cwd }) => {
   /** @type {typeof fs.writeFile} */
@@ -225,7 +165,7 @@ const makeScopedWriteFile = ({ fs, cwd }) => {
 
 /**
  * @param {{
- *   fs: FsPromises;
+ *   fs: typeof FsPromises;
  *   cwd: string;
  *   resolvedBuilderPath: string;
  *   args: string[];
@@ -273,16 +213,18 @@ const runInProcess = async ({
     resolvedBuilderPath,
     cwd,
   );
-  if (materialized) {
-    return materialized;
+  if (!materialized) {
+    throw Error(
+      `No core-eval proposal materials were emitted by ${resolvedBuilderPath}`,
+    );
   }
 
-  return readProposalMaterialsFromPlans(fs, cwd, resolvedBuilderPath);
+  return materialized;
 };
 
 /**
  * @param {{
- *   fs: FsPromises;
+ *   fs: typeof FsPromises;
  *   cwd: string;
  *   resolvedBuilderPath: string;
  *   args: string[];
@@ -332,7 +274,7 @@ const runWithShell = async ({
  *   cwd?: string;
  *   mode?: ProposalBuildMode;
  *   cacheDir?: string;
- *   fs?: FsPromises;
+ *   fs?: typeof FsPromises;
  *   now?: () => number;
  *   console?: Console;
  *   childProcess?: Pick<typeof import('node:child_process'), 'execFileSync'>;

@@ -6,9 +6,10 @@ import { defaultSerializer } from '@agoric/internal/src/storage-test-utils.js';
 import { eventLoopIteration } from '@agoric/internal/src/testing-utils.js';
 import { ROOT_STORAGE_PATH } from '@agoric/orchestration/tools/contract-tests.js';
 import type { Installation, Invitation, ZoeService } from '@agoric/zoe';
+// eslint-disable-next-line import/no-named-as-default -- buildZoeManualTimer is both the named and default export; the names match by design
 import buildZoeManualTimer from '@agoric/zoe/tools/manualTimer.js';
 import { setUpZoeForTest } from '@agoric/zoe/tools/setup-zoe.js';
-import { E } from '@endo/far';
+import { E, Far } from '@endo/far';
 import { passStyleOf } from '@endo/pass-style';
 import { M } from '@endo/patterns';
 import type { ExecutionContext } from 'ava';
@@ -153,6 +154,15 @@ const forkDeployBase = async (
     common.commonPrivateArgs,
     timerService,
   );
+  const postalService = Far('DummyPostalServicePublicFacet', {
+    async getDepositFacet(addr: string) {
+      return E(common.bootstrap.namesByAddress).lookup(addr, 'depositFacet');
+    },
+    async deliverPayment(addr: string, payment: Invitation) {
+      const depositFacet = await this.getDepositFacet(addr);
+      await E(depositFacet).receive(payment);
+    },
+  });
   const jigP = base.vatAdminState?.prepareJig?.();
 
   const started = await time('zoe.startInstance', () =>
@@ -164,7 +174,10 @@ const forkDeployBase = async (
         Access: common.brands.poc26.issuer,
       },
       {},
-      makePrivateArgs(overrides),
+      makePrivateArgs({
+        postalService,
+        ...overrides,
+      }),
     ),
   );
   assert.doesNotThrow(() =>
@@ -192,6 +205,7 @@ const forkDeployBase = async (
     },
     zoe: base.zoe,
     contractBaggage,
+    postalService,
     started,
     timerService,
   };
@@ -247,10 +261,10 @@ export const deploy = async (
 };
 
 export const setupTrader = async (
-  t,
+  t: ExecutionContext,
   initial = 10_000,
   overrides: Partial<PortfolioPrivateArgs> = {},
-  { traderCount = 1 }: { traderCount?: number } = {},
+  { traderCount = 1 }: { traderCount?: 1 | 2 } = {},
 ) => {
   const deployed = await deploy(t, overrides);
   const { common, zoe, started } = deployed;
@@ -276,15 +290,65 @@ export const setupTrader = async (
       await E(myWallet).deposit(bld.mint.mintPayment(bld.make(10_000n)));
       return makeTrader(myWallet, started.instance, readPublished);
     });
+
+  // Create the initial traders eagerly inside setupTrader for performance,
+  // while still returning makeFundedTrader so callers can create
+  // additional funded traders after setupTrader returns when needed.
+  // Empirically the fully deferred pattern adds ~1.6s per setup
+  // invocation — measurable in test.macro files where setup runs once
+  // per scenario (e.g. ymax-scenario.test.ts × 12 scenarios → ~19s
+  // regression).
   const trader1 = await makeFundedTrader();
-  const trader2 = traderCount > 1 ? await makeFundedTrader() : undefined;
+  const trader2 = traderCount === 2 ? await makeFundedTrader() : undefined;
+
   const { ibcBridge } = common.mocks;
   ibcBridge.setAddressPrefix('noble');
   for (const { msg, ack } of values(makeUSDNIBCTraffic())) {
     ibcBridge.addMockAck(msg, ack);
   }
-  for (const { msg, ack } of values(makeCCTPTraffic())) {
-    ibcBridge.addMockAck(msg, ack);
+
+  // `dest` is the portfolio's predicted wallet address on each chain. The
+  // prediction depends on the chain's gateway, and `contractsMock` gives
+  // Ethereum, Optimism and Base the same gateway, so they share an address.
+  const cctpTrafficParams = [
+    // Ethereum
+    {
+      dest: '0x5ea5b8bba287da59b100e85c6c5ec982e6f528ff',
+      destinationDomain: 0,
+    },
+    // Avalanche
+    {
+      dest: '0xfbc3e68cd36d341ed9252e2d0bb77871e736f1cf',
+      destinationDomain: 1,
+    },
+    // Arbitrum
+    {
+      dest: '0x8fcc8340520552c3cc861acaaa752e2d38bff2bb',
+      destinationDomain: 3,
+    },
+    // Optimism
+    {
+      dest: '0x5ea5b8bba287da59b100e85c6c5ec982e6f528ff',
+      destinationDomain: 2,
+    },
+    // Base
+    {
+      dest: '0x5ea5b8bba287da59b100e85c6c5ec982e6f528ff',
+      destinationDomain: 6,
+    },
+  ];
+
+  for (const { dest, destinationDomain } of cctpTrafficParams) {
+    for (const { msg, ack } of values(
+      makeCCTPTraffic(
+        'noble1test',
+        `${3_333.33 * 1000000}`,
+        dest,
+        destinationDomain,
+      ),
+    )) {
+      ibcBridge.addMockAck(msg, ack);
+    }
   }
 
   let resolverMakersP: ReturnType<typeof getResolverMakers> | undefined;
@@ -371,6 +435,9 @@ export const setupTrader = async (
     },
     settleTransaction: settleTx,
   });
+
+  // Ensure any pending async operations (e.g. storage updates) are flushed before returning from setup.
+  await eventLoopIteration();
 
   return {
     ...deployed,

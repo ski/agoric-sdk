@@ -24,11 +24,16 @@ import {
   coerceAccountId,
   leftPadEthAddressTo32Bytes,
 } from '@agoric/orchestration/src/utils/address.js';
-import type { MovementDesc } from '@agoric/portfolio-api';
+import {
+  type ChainTokenMetadata,
+  type FlowFeatures,
+  type MovementDesc,
+} from '@agoric/portfolio-api';
 import { AxelarChain } from '@agoric/portfolio-api/src/constants.js';
 import { fromBech32 } from '@cosmjs/encoding';
+import { encodeAbiParameters } from '@agoric/orchestration/src/vendor/viem/viem-abi.js';
 import { Fail, q, X } from '@endo/errors';
-import { makeEvmAbiCallBatch } from './evm-facade.ts';
+import { makeEvmAbiCallBatch, makeEvmContract } from './evm-facade.ts';
 import { aavePoolABI, aaveRewardsControllerABI } from './interfaces/aave.ts';
 import { beefyVaultABI } from './interfaces/beefy.ts';
 import {
@@ -37,10 +42,20 @@ import {
 } from './interfaces/compound.ts';
 import { erc20ABI } from './interfaces/erc20.ts';
 import { erc4626ABI } from './interfaces/erc4626.ts';
+import { merkleDistributorABI } from './interfaces/merkle-distributor.ts';
+import {
+  bundler3ABI,
+  generalAdapter1ABI,
+} from './interfaces/morpho-bundler3.ts';
+import { getOneInchSwapArgs, oneInchRouterABI } from './interfaces/one-inch.ts';
 import {
   tokenMessengerABI,
   tokenMessengerV2ABI,
 } from './interfaces/token-messenger.ts';
+import {
+  universalRouterABI,
+  balanceCheckErc20Schema,
+} from './interfaces/universal-router.ts';
 import { walletHelperABI } from './interfaces/wallet-helper.ts';
 import { generateNobleForwardingAddress } from './noble-fwd-calc.js';
 import type {
@@ -56,7 +71,9 @@ import {
 } from './portfolio.flows.ts';
 import { TxType } from './resolver/constants.js';
 import type { ResolverKit } from './resolver/resolver.exo.ts';
-import type { PoolKey } from './type-guards.ts';
+import type { ClaimBoundStep, SwapBoundStep } from './reward-bindings.ts';
+import type { TxId } from './resolver/types.ts';
+import type { PoolKey, EVMContractAddressesMap } from './type-guards.ts';
 import { appendTxIds } from './utils/traffic.ts';
 import {
   provideEVMAccount as provideEVMLegacyAccount,
@@ -78,16 +95,34 @@ export type EVMContext = {
   gmpFee: DenomAmount;
   gmpChain: Chain<{ chainId: string }>;
   addresses: EVMContractAddresses;
+  contracts: EVMContractAddressesMap;
+  chainMetadata: ChainTokenMetadata;
   gmpAddresses: GmpAddresses;
   axelarIds: AxelarId;
   poolKey?: PoolKey;
   resolverClient: GuestInterface<ResolverKit['client']>;
   nobleForwardingChannel: `channel-${number}`;
   detail?: MovementDesc['detail'];
+  /**
+   * Features of the flow this step belongs to. Flows replaying from before a
+   * feature was introduced don't have it, so gate new host interactions on it.
+   */
+  features?: FlowFeatures;
+};
+
+/** Context for sending a GMP contract call. */
+export type GMPCallContext = EVMContext & {
+  /**
+   * Called with the txId of the GMP tx registered for this call, before it is
+   * sent.
+   */
+  onGmpTxId?: (txId: TxId) => void;
 };
 
 const trace = makeTracer('GMPF');
 const { keys } = Object;
+
+const MAX_UINT256 = 2n ** 256n - 1n;
 
 export const sendGMPContractCall: typeof sendLegacyGMPContractCall = async (
   ctx,
@@ -212,7 +247,7 @@ export const CCTP = {
     const { chainId, remoteAddress } = dest;
     traceTransfer('transfer', denomAmount, 'to', remoteAddress);
     amount.value >= CCTP_OUTBOUND_THRESHOLD ||
-      Fail`too small to relay: ${q(amount)} below ${CCTP_OUTBOUND_THRESHOLD}`;
+      Fail`too small to relay: ${q(amount)} below ${q(CCTP_OUTBOUND_THRESHOLD)}`;
     const destinationAddress: AccountId = `${chainId}:${remoteAddress}`;
     const { ica } = src;
 
@@ -308,31 +343,64 @@ export const CCTPv2 = {
         ? FINALITY_THRESHOLD.CONFIRMED
         : FINALITY_THRESHOLD.FINALIZED;
 
+    const destAddresses = ctx.contracts[dest.chainName];
+    const destinationCallerAddress = destAddresses.cctpRelayer;
+    const destinationCaller: `0x${string}` = destinationCallerAddress
+      ? `0x${encodeHex(leftPadEthAddressTo32Bytes(destinationCallerAddress))}`
+      : ZERO_BYTES32;
+
     usdc.approve(tokenMessengerV2, amount.value);
     tm.depositForBurn(
       amount.value,
       destDomain,
       mintRecipient,
       addresses.usdc,
-      // destinationCaller: bytes32(0) = any caller allowed
-      ZERO_BYTES32,
+      destinationCaller,
       maxFee,
       minFinalityThreshold,
     );
 
     const calls = session.finish();
 
-    const { txId, result } = ctx.resolverClient.registerTransaction(
-      TxType.CCTP_TO_EVM,
-      `${dest.chainId}:${dest.remoteAddress}`,
-      amount.value,
-      undefined, // expectedAddr - not used for CCTP_V2
-      `${src.chainId}:${src.remoteAddress}`, // sourceAddress for domain mapping
-    );
+    const { resolverClient } = ctx;
+    const trackCctpBurn = !!ctx.features?.trackCctpBurn;
+    const cctpTxMeta = harden({
+      type: TxType.CCTP_TO_EVM,
+      destinationAddress: `${dest.chainId}:${dest.remoteAddress}` as AccountId,
+      amountValue: amount.value,
+      sourceAddress: `${src.chainId}:${src.remoteAddress}` as AccountId,
+      cctpVersion: 2,
+      ...(destinationCallerAddress
+        ? {
+            destinationCaller:
+              `${dest.chainId}:${destinationCallerAddress}` as AccountId,
+          }
+        : {}),
+    });
+    const { txId, result } = resolverClient.createPendingTx(cctpTxMeta);
 
-    const sent = sendGMPContractCall(ctx, src, calls, ...optsArgs);
+    // Without trackCctpBurn, keep the exact host interactions of flows created
+    // before that feature, for replay fidelity.
+    const gmpCtx: GMPCallContext = trackCctpBurn
+      ? {
+          ...ctx,
+          onGmpTxId: burnTxId =>
+            resolverClient.updateTxMeta(
+              txId,
+              harden({ ...cctpTxMeta, burnTxId }),
+            ),
+        }
+      : ctx;
+    const sent = sendGMPContractCall(gmpCtx, src, calls, ...optsArgs);
     appendTxIds(optsArgs[0]?.progressTracker, [txId]);
-    await sent;
+    await (trackCctpBurn
+      ? sent.catch(reason => {
+          // The burn was not executed, so the CCTP transfer will never happen.
+          (result as unknown as Promise<void>).catch(() => {});
+          resolverClient.unsubscribe(txId, `burn failed: ${reason}`);
+          throw reason;
+        })
+      : sent);
     await result;
 
     traceTransfer('transfer complete');
@@ -344,6 +412,91 @@ export const CCTPv2 = {
   EVMContext
 >;
 harden(CCTPv2);
+
+/**
+ * Swap a reward token to USDC on an EVM chain via 1inch, as bound from signed
+ * swap instructions (see `bindRewardSwap`).
+ *
+ * Approves exactly `amountIn` of `tokenIn` for the router, and resets the
+ * allowance afterwards, so the route can spend nothing else.
+ *
+ * @see {@link https://business.1inch.com/portal/documentation/apis/swap/classic-swap/quick-start}
+ */
+export const swapRewardToStable = async (
+  ctx: EVMContext,
+  gInfo: Parameters<typeof sendGMPContractCall>[1],
+  swap: SwapBoundStep,
+  ...optsArgs: [OrchestrationOptions?]
+) => {
+  // The calldata layout and router are provider-specific; only 1inch is
+  // supported so far. Branch explicitly so a new provider must add its own.
+  swap.provider === '1inch' ||
+    Fail`unsupported swap provider ${q(swap.provider)}`;
+  const { router, tokenIn, amountIn } = swap;
+
+  const session = makeEvmAbiCallBatch();
+  const token = session.makeContract(tokenIn, erc20ABI);
+  token.approve(router, amountIn);
+  const oneInchRouter = session.makeContract(router, oneInchRouterABI);
+  oneInchRouter.swap(
+    ...getOneInchSwapArgs(swap, { receiver: gInfo.remoteAddress }),
+  );
+  // Reset the allowance so the router cannot retain a spending grant if it
+  // consumed less than amountIn.
+  token.approve(router, 0n);
+  const [approve, routerSwap, reset] = session.finish();
+  // Reproduce the provider's calldata: its suffix follows the ABI-encoded
+  // arguments, outside of them.
+  const calls = harden([
+    approve,
+    { ...routerSwap, calldataSuffix: swap.calldataSuffix },
+    reset,
+  ]);
+
+  return sendGMPContractCall(ctx, gInfo, calls, ...optsArgs);
+};
+harden(swapRewardToStable);
+
+/**
+ * Claim a Merkl entitlement for the portfolio's own account, as bound from
+ * signed claim evidence (see `bindRewardClaim`). The distributor verifies the
+ * proof and pays only what was not claimed yet; a stale proof reverts.
+ */
+export const claimMerklRewards = async (
+  ctx: EVMContext,
+  gInfo: Parameters<typeof sendGMPContractCall>[1],
+  claim: ClaimBoundStep & { protocol: 'merkl' },
+  ...optsArgs: [OrchestrationOptions?]
+) => {
+  const { distributor, tokenId, cumulativeAmount, proofs } = claim;
+  const session = makeEvmAbiCallBatch();
+  const md = session.makeContract(distributor, merkleDistributorABI);
+  md.claim([gInfo.remoteAddress], [tokenId], [cumulativeAmount], [[...proofs]]);
+  return sendGMPContractCall(ctx, gInfo, session.finish(), ...optsArgs);
+};
+harden(claimMerklRewards);
+
+const addMinimumBalanceCheck = (
+  session: ReturnType<typeof makeEvmAbiCallBatch>,
+  ctx: EVMContext,
+  owner: `0x${string}`,
+  token: `0x${string}`,
+  minimum: bigint,
+) => {
+  if (minimum === 0n) return;
+  const router =
+    ctx.addresses.universalRouter ||
+    Fail`Universal Router not configured for minimum withdrawal`;
+  const universalRouter = session.makeContract(router, universalRouterABI);
+  // No allow-revert bit: the whole batch fails.
+  universalRouter.execute(balanceCheckErc20Schema.commandByte, [
+    encodeAbiParameters(balanceCheckErc20Schema.inputs, [
+      owner,
+      token,
+      minimum,
+    ]),
+  ]);
+};
 
 export const AaveProtocol = {
   protocol: 'Aave',
@@ -361,23 +514,46 @@ export const AaveProtocol = {
 
     return sendGMPContractCall(ctx, src, calls, ...optsArgs);
   },
-  withdraw: async (ctx, amount, dest, claim, ...optsArgs) => {
+  withdraw: async (ctx, amount, dest, ...optsArgs) => {
     const { remoteAddress } = dest;
     const { addresses: a } = ctx;
 
     const session = makeEvmAbiCallBatch();
-    if (claim) {
-      const aaveRewardsController = session.makeContract(
-        a.aaveRewardsController,
-        aaveRewardsControllerABI,
-      );
-      aaveRewardsController.claimAllRewardsToSelf([a.aaveUSDC]);
-    }
     const aave = session.makeContract(a.aavePool, aavePoolABI);
     aave.withdraw(a.usdc, amount.value, remoteAddress);
     const calls = session.finish();
 
     return sendGMPContractCall(ctx, dest, calls, ...optsArgs);
+  },
+  withdrawMax: async (ctx, minimumProceeds, dest, ...optsArgs) => {
+    const { addresses: a } = ctx;
+    const session = makeEvmAbiCallBatch();
+    addMinimumBalanceCheck(
+      session,
+      ctx,
+      dest.remoteAddress,
+      a.aaveUSDC,
+      minimumProceeds,
+    );
+    const aave = session.makeContract(a.aavePool, aavePoolABI);
+    aave.withdraw(a.usdc, MAX_UINT256, dest.remoteAddress);
+    return sendGMPContractCall(ctx, dest, session.finish(), ...optsArgs);
+  },
+  claimRewards: async (ctx, dest, claim, ...optsArgs) => {
+    if (claim.protocol !== 'aave') {
+      throw Fail`Aave cannot claim ${q(claim.protocol)} rewards`;
+    }
+    const { controller, asset, tokenId } = claim;
+    const session = makeEvmAbiCallBatch();
+    const aaveRewardsController = session.makeContract(
+      controller,
+      aaveRewardsControllerABI,
+    );
+    // Claim all the rewards of the token accrued when this executes.
+    aaveRewardsController.claimRewardsToSelf([asset], MAX_UINT256, tokenId);
+    const calls = session.finish();
+
+    await sendGMPContractCall(ctx, dest, calls, ...optsArgs);
   },
 } as const satisfies ProtocolDetail<'Aave', AxelarChain, EVMContext>;
 
@@ -395,21 +571,43 @@ export const CompoundProtocol = {
 
     return sendGMPContractCall(ctx, src, calls, ...optsArgs);
   },
-  withdraw: async (ctx, amount, dest, claim, ...optsArgs) => {
+  withdraw: async (ctx, amount, dest, ...optsArgs) => {
     const { addresses: a } = ctx;
     const session = makeEvmAbiCallBatch();
-    if (claim) {
-      const compoundRewardsController = session.makeContract(
-        a.compoundRewardsController,
-        compoundRewardsControllerABI,
-      );
-      compoundRewardsController.claim(a.compound, dest.remoteAddress, true);
-    }
     const compound = session.makeContract(a.compound, compoundABI);
     compound.withdraw(a.usdc, amount.value);
     const calls = session.finish();
 
     return sendGMPContractCall(ctx, dest, calls, ...optsArgs);
+  },
+  withdrawMax: async (ctx, minimumProceeds, dest, ...optsArgs) => {
+    const { addresses: a } = ctx;
+    const session = makeEvmAbiCallBatch();
+    addMinimumBalanceCheck(
+      session,
+      ctx,
+      dest.remoteAddress,
+      a.compound,
+      minimumProceeds,
+    );
+    const compound = session.makeContract(a.compound, compoundABI);
+    compound.withdraw(a.usdc, MAX_UINT256);
+    return sendGMPContractCall(ctx, dest, session.finish(), ...optsArgs);
+  },
+  claimRewards: async (ctx, dest, claim, ...optsArgs) => {
+    if (claim.protocol !== 'compound') {
+      throw Fail`Compound cannot claim ${q(claim.protocol)} rewards`;
+    }
+    const { controller, comet } = claim;
+    const session = makeEvmAbiCallBatch();
+    const compoundRewardsController = session.makeContract(
+      controller,
+      compoundRewardsControllerABI,
+    );
+    compoundRewardsController.claim(comet, dest.remoteAddress, true);
+    const calls = session.finish();
+
+    await sendGMPContractCall(ctx, dest, calls, ...optsArgs);
   },
 } as const satisfies ProtocolDetail<'Compound', AxelarChain, EVMContext>;
 
@@ -430,7 +628,7 @@ export const BeefyProtocol = {
 
     return sendGMPContractCall(ctx, src, calls, ...optsArgs);
   },
-  withdraw: async (ctx, amount, dest, _claim, ...optsArgs) => {
+  withdraw: async (ctx, amount, dest, ...optsArgs) => {
     const { addresses: a, poolKey } = ctx;
     const session = makeEvmAbiCallBatch();
     const vaultAddress =
@@ -438,10 +636,8 @@ export const BeefyProtocol = {
       assert.fail(X`Beefy pool key ${q(poolKey)} not found in addresses`);
     const vault = session.makeContract(vaultAddress, beefyVaultABI);
     const walletHelper = session.makeContract(a.walletHelper, walletHelperABI);
-    // Max possible value for approval
-    const maxUint256 = 2n ** 256n - 1n;
     // Give infinite approval because we dont know the exact amount the helper will withdraw
-    vault.approve(a.walletHelper, maxUint256);
+    vault.approve(a.walletHelper, MAX_UINT256);
     walletHelper.beefyWithdrawUSDC(vaultAddress, amount.value);
     vault.approve(a.walletHelper, 0n);
     const calls = session.finish();
@@ -472,7 +668,7 @@ export const ERC4626Protocol = {
 
     await sendGMPContractCall(ctx, src, calls, ...optsArgs);
   },
-  withdraw: async (ctx, amount, dest, _claim, ...optsArgs) => {
+  withdraw: async (ctx, amount, dest, ...optsArgs) => {
     const { addresses: a, poolKey } = ctx;
     const { remoteAddress } = dest;
     const session = makeEvmAbiCallBatch();
@@ -481,6 +677,49 @@ export const ERC4626Protocol = {
       assert.fail(X`ERC4626 pool key ${q(poolKey)} not found in addresses`);
     const vault = session.makeContract(vaultAddress, erc4626ABI);
     vault.withdraw(amount.value, remoteAddress, remoteAddress);
+    const calls = session.finish();
+
+    await sendGMPContractCall(ctx, dest, calls, ...optsArgs);
+  },
+  redeem: async (ctx, shares, dest, minimumProceeds, ...optsArgs) => {
+    const { addresses: a, poolKey } = ctx;
+    const { remoteAddress } = dest;
+    const session = makeEvmAbiCallBatch();
+    const vaultAddress =
+      a[poolKey] ||
+      assert.fail(X`ERC4626 pool key ${q(poolKey)} not found in addresses`);
+    if (minimumProceeds > 0n) {
+      const { morphoBundler3, morphoGeneralAdapter1 } = a;
+      if (!morphoBundler3 || !morphoGeneralAdapter1) {
+        throw Fail`Morpho minimum redemption contracts not configured for ${q(poolKey)}`;
+      }
+      (shares > 0n && shares <= 10n ** 27n) ||
+        Fail`shares ${q(shares)} exceed the range for enforcing a minimum`;
+      const vault = session.makeContract(vaultAddress, erc20ABI);
+      vault.approve(morphoGeneralAdapter1, shares);
+      const adapter = makeEvmContract(generalAdapter1ABI);
+      const redeemData = adapter.erc4626Redeem(
+        vaultAddress,
+        shares,
+        (minimumProceeds * 10n ** 27n) / shares,
+        remoteAddress,
+        remoteAddress,
+      );
+      const bundler = session.makeContract(morphoBundler3, bundler3ABI);
+      bundler.multicall([
+        {
+          to: morphoGeneralAdapter1,
+          data: redeemData,
+          value: 0n,
+          skipRevert: false,
+          callbackHash:
+            '0x0000000000000000000000000000000000000000000000000000000000000000',
+        },
+      ]);
+    } else {
+      const vault = session.makeContract(vaultAddress, erc4626ABI);
+      vault.redeem(shares, remoteAddress, remoteAddress);
+    }
     const calls = session.finish();
 
     await sendGMPContractCall(ctx, dest, calls, ...optsArgs);

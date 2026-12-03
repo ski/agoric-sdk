@@ -5,7 +5,16 @@ import { assert } from '@endo/errors';
 import type { Brand } from '@agoric/ertp';
 import type { TypedPattern } from '@agoric/internal';
 import { AnyNatAmountShape } from '@agoric/orchestration';
-import type { AssetPlaceRef, MovementDesc } from '@agoric/portfolio-api';
+import {
+  ClaimRewardsSelectorShape,
+  SwapSelectorShape,
+  WithdrawParamsShape,
+  type AssetPlaceRef,
+  type FundsFlowPlan,
+  type FundsFlowPlanExt,
+  type MovementDesc,
+  type MovementDescExt,
+} from '@agoric/portfolio-api';
 import {
   AxelarChain,
   SupportedChain,
@@ -23,6 +32,8 @@ const { keys, values } = Object;
 export type SeatKeyword = 'Cash' | 'Deposit';
 export const seatKeywords: SeatKeyword[] = ['Cash', 'Deposit'];
 harden(seatKeywords);
+
+export const MAX_PLAN_STEPS = 30;
 
 const AssetPlaceRefShape = M.or(
   ...seatKeywords.map(kw => `<${kw}>`),
@@ -110,41 +121,91 @@ export const getKeywordOfPlaceRef = (
   return keyword as SeatKeyword;
 };
 
-export type OfferArgsFor = {
-  deposit: { flow?: MovementDesc[] };
-  openPortfolio: { flow?: MovementDesc[]; targetAllocation?: TargetAllocation };
-  rebalance: { flow?: MovementDesc[]; targetAllocation?: TargetAllocation };
+/**
+ * Offers no longer carry a plan (`flow`): steps come only from the planner or
+ * from a delegated agent.
+ *
+ * `openPortfolio` still accepts this property only so that activations
+ * started before the change replay as far as the `rebalance` tombstone.
+ */
+export type LegacyOfferPlan = {
+  /** @deprecated offers can no longer supply a plan */
+  flow?: MovementDesc[];
 };
 
+export type OfferArgsFor = {
+  deposit: Record<string, never>;
+  openPortfolio: { targetAllocation?: TargetAllocation };
+  rebalance: { targetAllocation?: TargetAllocation };
+  transferOwnershipToEVM: {
+    /** the EVM account designated as the new owner */
+    evmAddress: `0x${string}`;
+    /**
+     * Last time the transfer can be accepted: an absolute time in seconds
+     * since the Unix epoch, as measured by Agoric chain time. Must be at most
+     * `MAX_YMAX_DEADLINE_OFFSET_SECONDS` into the future.
+     */
+    deadlineTimestampSeconds: bigint;
+  };
+};
+
+/**
+ * Build shapes that depend on runtime-supplied remotables such as the USDC
+ * brand.
+ *
+ * The historical name is now a misnomer: the returned collection includes
+ * reusable movement and plan shapes as well as offer-argument shapes.
+ */
 export const makeOfferArgsShapes = (usdcBrand: Brand<'nat'>) => {
-  const usdcAmountShape = makeNatAmountShape(usdcBrand, 1n);
-  const movementDescShape = M.splitRecord(
+  const amountShape = makeNatAmountShape(usdcBrand);
+  const places = harden({ src: AssetPlaceRefShape, dest: AssetPlaceRefShape });
+  const optionalFields = harden({
+    withdraw: WithdrawParamsShape,
+    fee: AnyNatAmountShape,
+    detail: M.recordOf(M.string(), M.nat()),
+    claimRewards: ClaimRewardsSelectorShape,
+    swap: SwapSelectorShape,
+  });
+  // Structural compatibility does not establish support for a future place.
+  // Known amounts and withdrawal parameters use the same checks as movements.
+  const movementDescShapeExt: TypedPattern<MovementDescExt> = M.splitRecord(
+    { src: M.string(), dest: M.string(), amount: amountShape },
+    optionalFields,
+    M.record(),
+  );
+  // Reuse the extensible structure while admitting only supported places.
+  // Additional movement fields remain accepted at existing offer boundaries.
+  const movementDescShape = M.and(
+    M.splitRecord(places, {}, M.record()),
+    movementDescShapeExt,
+  );
+  const flowShape = M.arrayOf(movementDescShape, {
+    arrayLengthLimit: MAX_PLAN_STEPS,
+  });
+  const orderShape: TypedPattern<FundsFlowPlan['order']> = M.arrayOf(
+    [
+      M.number(),
+      M.arrayOf(M.number(), { arrayLengthLimit: MAX_PLAN_STEPS - 1 }),
+    ],
+    { arrayLengthLimit: MAX_PLAN_STEPS },
+  );
+  const planShapeExt: TypedPattern<FundsFlowPlanExt> = M.splitRecord(
     {
-      amount: usdcAmountShape,
-      src: AssetPlaceRefShape,
-      dest: AssetPlaceRefShape,
+      flow: M.arrayOf(movementDescShapeExt, {
+        arrayLengthLimit: MAX_PLAN_STEPS,
+      }),
     },
-    {
-      fee: AnyNatAmountShape,
-      detail: M.recordOf(M.string(), M.nat()),
-      claim: M.boolean(),
-    },
-    // Be robust in the face of additional properties
+    { order: orderShape },
     M.record(),
   );
 
   return {
-    deposit: M.splitRecord(
-      {},
-      {
-        flow: M.arrayOf(movementDescShape),
-      },
-      {},
-    ) as TypedPattern<OfferArgsFor['deposit']>,
+    // Offers must not carry a plan (`flow`); see LegacyOfferPlan. These are
+    // closed records, so an offer that still includes one is rejected.
+    deposit: M.splitRecord({}, {}, {}) as TypedPattern<OfferArgsFor['deposit']>,
     openPortfolio: M.splitRecord(
       {},
       {
-        flow: M.arrayOf(movementDescShape, { arrayLengthLimit: 12 }),
         destinationEVMChain: M.or(...keys(AxelarChain)),
         targetAllocation: TargetAllocationShape,
       },
@@ -153,12 +214,23 @@ export const makeOfferArgsShapes = (usdcBrand: Brand<'nat'>) => {
     rebalance: M.splitRecord(
       {},
       {
-        flow: M.arrayOf(movementDescShape),
         targetAllocation: TargetAllocationShape,
       },
       {},
     ) as TypedPattern<OfferArgsFor['rebalance']>,
+    transferOwnershipToEVM: M.splitRecord(
+      { evmAddress: M.string(), deadlineTimestampSeconds: M.nat() },
+      {},
+      {},
+    ) as TypedPattern<OfferArgsFor['transferOwnershipToEVM']>,
+    plan: M.and(
+      planShapeExt,
+      // Restrict places and top-level fields without widening plan admission.
+      M.splitRecord({ flow: flowShape }, { order: orderShape }, {}),
+    ) as TypedPattern<FundsFlowPlan>,
     movementDescShape: movementDescShape as TypedPattern<MovementDesc>,
+    movementDescShapeExt,
+    planShapeExt,
   };
 };
 harden(makeOfferArgsShapes);

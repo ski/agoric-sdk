@@ -25,6 +25,7 @@ import {
 } from '@aglocal/portfolio-contract/src/resolver/constants.js';
 
 import type { CaipChainId } from '@agoric/orchestration';
+import { makeKeyedConcurrencyLimiter } from '../src/concurrency-limiter.ts';
 import { loadConfig } from '../src/config.ts';
 import { CosmosRPCClient } from '../src/cosmos-rpc.ts';
 import { createEVMContext, prepareAbortController } from '../src/support.ts';
@@ -32,7 +33,11 @@ import { makeEvmRpc, type EvmRpc } from '../src/evm-scanner.ts';
 import type { SimplePowers } from '../src/main.ts';
 import { makeSQLiteKeyValueStore } from '../src/kv-store.ts';
 import type { HandlePendingTxOpts } from '../src/pending-tx-manager.ts';
-import { handlePendingTx } from '../src/pending-tx-manager.ts';
+import {
+  handlePendingTx,
+  LOOKBACK_RPC_CONCURRENCY,
+} from '../src/pending-tx-manager.ts';
+import { makeNowISO } from '../src/utils.ts';
 import {
   parseStreamCell,
   parseStreamCellValue,
@@ -52,15 +57,16 @@ export const processTx = async (
     env = process.env,
     fetch = globalThis.fetch,
     generateInterval = timersPromises.setInterval,
-    _now = Date.now,
+    now = globalThis.performance.now.bind(globalThis.performance),
     setTimeout = globalThis.setTimeout,
     connectWithSigner = SigningStargateClient.connectWithSigner,
+    // Default to the wall clock for debugging sent transactions.
+    makeNonce = makeNowISO(Date.now),
     AbortController = globalThis.AbortController,
     AbortSignal = globalThis.AbortSignal,
     WebSocket = ws.WebSocket,
   } = {},
 ) => {
-  void _now;
   console.log(`\n🔍 Resolving transaction: ${txId}\n`);
 
   const maybeOpts = cliArgs;
@@ -83,7 +89,7 @@ export const processTx = async (
   const { clusterName } = config;
 
   const networkConfig = await fetchEnvNetworkConfig({
-    env: { AGORIC_NET: config.cosmosRest.agoricNetworkSpec },
+    env: { AGORIC_NET: config.agoricNetworkSpec },
     fetch,
   });
   const agoricRpcAddr = networkConfig.rpcAddrs[0];
@@ -111,10 +117,13 @@ export const processTx = async (
   const failedEvmChains = [] as Array<keyof typeof evmCtx.evmProviders>;
   const evmHeights = await deeplyFulfilledObject(
     objectMap(evmCtx.evmProviders, (provider, chainId) =>
-      provider.getBlockNumber().catch(err => {
-        failedEvmChains.push(chainId);
-        return { error: err.message };
-      }),
+      provider
+        .getProvider()
+        .getBlockNumber()
+        .catch(err => {
+          failedEvmChains.push(chainId);
+          return { error: err.message };
+        }),
     ),
   );
   if (isVerbose) {
@@ -184,16 +193,18 @@ export const processTx = async (
         retryProviders,
         fetch,
         setTimeout,
-        now: Date.now,
+        now,
         kvStore,
         makeAbortController,
         log: (...args) => console.log('[TX]', ...args),
         error: (...args) => console.error('[ERROR]', ...args),
         marshaller,
         signingSmartWalletKit,
+        makeNonce,
         vstoragePathPrefixes,
         axelarApiUrl: config.axelar.apiUrl,
         pendingTxAbortControllers: new Map(),
+        runLookbackScan: makeKeyedConcurrencyLimiter(LOOKBACK_RPC_CONCURRENCY),
       });
 
       // Get the block timestamp for lookback mode

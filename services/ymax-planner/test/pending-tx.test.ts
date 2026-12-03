@@ -2,20 +2,39 @@ import test from 'ava';
 import { ethers } from 'ethers';
 import { boardSlottingMarshaller } from '@agoric/client-utils';
 import { objectMap } from '@endo/patterns';
-import type { WebSocketProvider } from 'ethers';
-import { TxType } from '@aglocal/portfolio-contract/src/resolver/constants.js';
+import { makePromiseKit } from '@endo/promise-kit';
+import {
+  TxStatus,
+  TxType,
+} from '@aglocal/portfolio-contract/src/resolver/constants.js';
 import type {
   PendingTx,
   TxId,
 } from '@aglocal/portfolio-contract/src/resolver/types.ts';
 import { createMockPendingTxData } from '@aglocal/portfolio-contract/tools/mocks.ts';
 import type { CaipChainId } from '@agoric/orchestration';
-import { handlePendingTx } from '../src/pending-tx-manager.ts';
+import {
+  handlePendingTx,
+  settleWatcherResult,
+  watchWithRetry,
+} from '../src/pending-tx-manager.ts';
+import { WatcherTransportError } from '../src/watchers/watcher-utils.ts';
+import {
+  prepareAbortController,
+  type ReconnectingEvmProvider,
+} from '../src/support.ts';
 import type { EvmRpc } from '../src/evm-scanner.ts';
 import {
+  makeStartupPendingTxProcessor,
   processPendingTxEvents,
-  processInitialPendingTransactions,
+  startPendingTxIfCurrent,
 } from '../src/engine.ts';
+import {
+  getDerivedOutcome,
+  getIgnoredTx,
+  getResolvedTx,
+  setDerivedOutcome,
+} from '../src/kv-store.ts';
 import {
   createMockPendingTxOpts,
   createMockPendingTxEvent,
@@ -90,6 +109,35 @@ test('processPendingTxEvents handles multiple transaction events', async t => {
   t.like(handledTxs[1], { txId: 'tx2', type: TxType.GMP });
 });
 
+test('processPendingTxEvents reports watcher rejection', async t => {
+  const err = Error('live watcher failed');
+  const errors: Array<unknown[]> = [];
+  const txData = createMockPendingTxData({ type: TxType.CCTP_TO_EVM });
+  const events = [
+    createMockPendingTxEvent(
+      'tx1',
+      JSON.stringify(
+        createMockStreamCell([JSON.stringify(marshaller.toCapData(txData))]),
+      ),
+    ),
+  ];
+
+  await processPendingTxEvents(
+    events,
+    () => {
+      throw err;
+    },
+    {
+      ...createMockPendingTxOpts(),
+      error: (...args) => errors.push(args),
+    },
+  );
+  await new Promise(resolve => setImmediate(resolve));
+
+  t.is(errors.length, 1);
+  t.is(errors[0].at(-1), err);
+});
+
 test('processPendingTxEvents errors do not disrupt processing valid transactions', async t => {
   const { mockHandlePendingTx, handledTxs } = makeMockHandlePendingTx();
 
@@ -129,14 +177,17 @@ test('processPendingTxEvents errors do not disrupt processing valid transactions
     ...createMockPendingTxOpts(),
     error: (...args) => errorLog.push(args),
   });
-  if (errorLog.length !== 1) {
-    t.log(errorLog);
-  }
-  t.is(errorLog.length, 1);
-  t.regex(
-    errorLog[0].at(-1).message,
-    /\btx3\b.*Must have missing properties.*blockHeight/,
-  );
+  // tx2: malformed record (status=pending but no `type`) surfaces through
+  // mustMatch(data, PublishedTxShape, ...) — previously silently skipped.
+  // tx3: streamCell missing the required `blockHeight` field.
+  const messages = errorLog.map(args => args.at(-1).message);
+  const tx2Msg = messages.find(m => /\btx2\b/.test(m));
+  const tx3Msg = messages.find(m => /\btx3\b/.test(m));
+  t.truthy(tx2Msg, 'expected an error for tx2');
+  t.truthy(tx3Msg, 'expected an error for tx3');
+  t.regex(tx2Msg!, /Must match one of/);
+  t.regex(tx3Msg!, /Must have missing properties.*blockHeight/);
+  t.is(errorLog.length, 2);
 
   t.is(handledTxs.length, 2);
 });
@@ -171,6 +222,402 @@ test('processPendingTxEvents handles only pending transactions', async t => {
   t.is(handledTxs[0].status, 'pending');
 });
 
+test('processPendingTxEvents caches resolved-tx status when status flips to non-pending', async t => {
+  const { mockHandlePendingTx, handledTxs } = makeMockHandlePendingTx();
+
+  const opts = createMockPendingTxOpts();
+  const settledTx = createMockPendingTxData({
+    type: TxType.CCTP_TO_EVM,
+    status: 'success',
+  });
+  const events = [
+    createMockPendingTxEvent(
+      'tx99',
+      JSON.stringify(
+        createMockStreamCell([JSON.stringify(marshaller.toCapData(settledTx))]),
+      ),
+    ),
+  ];
+
+  t.is(getResolvedTx(opts.kvStore, 'tx99'), undefined);
+
+  await processPendingTxEvents(events, mockHandlePendingTx, opts);
+
+  t.is(handledTxs.length, 0);
+  t.is(getResolvedTx(opts.kvStore, 'tx99'), 'success');
+});
+
+test('processPendingTxEvents caches unsupported tx types so future startups skip them', async t => {
+  const { mockHandlePendingTx, handledTxs } = makeMockHandlePendingTx();
+
+  const opts = createMockPendingTxOpts();
+  // IBC_FROM_AGORIC is in MONITORS but not in RESOLVER_SUPPORTED_TRANSACTIONS,
+  // so events for it should be cached as ignored and never handled.
+  const ibcTx = createMockPendingTxData({
+    type: TxType.IBC_FROM_AGORIC,
+    status: 'pending',
+  });
+  const events = [
+    createMockPendingTxEvent(
+      'tx101',
+      JSON.stringify(
+        createMockStreamCell([JSON.stringify(marshaller.toCapData(ibcTx))]),
+      ),
+    ),
+  ];
+
+  t.is(getIgnoredTx(opts.kvStore, 'tx101'), undefined);
+
+  await processPendingTxEvents(events, mockHandlePendingTx, opts);
+
+  t.is(handledTxs.length, 0);
+  t.is(getIgnoredTx(opts.kvStore, 'tx101'), TxType.IBC_FROM_AGORIC);
+});
+
+test('processPendingTxEvents does not cache `setup` status', async t => {
+  const { mockHandlePendingTx, handledTxs } = makeMockHandlePendingTx();
+
+  const opts = createMockPendingTxOpts();
+  const setupTx = createMockPendingTxData({
+    type: TxType.CCTP_TO_EVM,
+    status: 'setup',
+  });
+  const events = [
+    createMockPendingTxEvent(
+      'tx100',
+      JSON.stringify(
+        createMockStreamCell([JSON.stringify(marshaller.toCapData(setupTx))]),
+      ),
+    ),
+  ];
+
+  await processPendingTxEvents(events, mockHandlePendingTx, opts);
+
+  t.is(handledTxs.length, 0);
+  t.is(getResolvedTx(opts.kvStore, 'tx100'), undefined);
+});
+
+test('live resolution before historical pending skips startup watcher', async t => {
+  const opts = createMockPendingTxOpts();
+  const handledTxs: PendingTx[] = [];
+  const resolvedTx = createMockPendingTxData({
+    type: TxType.CCTP_TO_EVM,
+    status: TxStatus.SUCCESS,
+  });
+  const pendingTx = createMockPendingTxData({
+    type: TxType.CCTP_TO_EVM,
+    status: TxStatus.PENDING,
+  });
+
+  await processPendingTxEvents(
+    [
+      createMockPendingTxEvent(
+        'tx1135',
+        JSON.stringify(
+          createMockStreamCell([
+            JSON.stringify(marshaller.toCapData(resolvedTx)),
+          ]),
+        ),
+      ),
+    ],
+    async tx => {
+      handledTxs.push(tx);
+    },
+    opts,
+  );
+
+  await makeStartupPendingTxProcessor(
+    [
+      {
+        blockHeight: 1000n,
+        tx: { txId: 'tx1135' as TxId, ...pendingTx },
+      },
+    ],
+    {
+      ...opts,
+      cosmosRpc: {
+        request: async () => ({
+          block: { header: { time: new Date(0).toISOString() } },
+        }),
+      } as any,
+    },
+    async tx => {
+      handledTxs.push(tx);
+    },
+  ).done;
+
+  t.deepEqual(handledTxs, []);
+  t.is(getResolvedTx(opts.kvStore, 'tx1135'), TxStatus.SUCCESS);
+});
+
+test('processInitialPendingTransactions reports watcher rejection', async t => {
+  const opts = createMockPendingTxOpts();
+  const errors: Array<unknown[]> = [];
+  const err = Error('startup watcher failed');
+  const pendingTx = createMockPendingTxData({
+    type: TxType.CCTP_TO_EVM,
+    status: TxStatus.PENDING,
+  });
+
+  await makeStartupPendingTxProcessor(
+    [{ blockHeight: 1000n, tx: { txId: 'tx-startup' as TxId, ...pendingTx } }],
+    {
+      ...opts,
+      error: (...args) => errors.push(args),
+      cosmosRpc: {
+        request: async () => ({
+          block: { header: { time: new Date(0).toISOString() } },
+        }),
+      } as any,
+    },
+    () => {
+      throw err;
+    },
+  ).done;
+  await new Promise(resolve => setImmediate(resolve));
+
+  t.is(errors.length, 1);
+  t.is(errors[0].at(-1), err);
+});
+
+test('historical pending starts one watcher and live completion aborts it', async t => {
+  const opts = createMockPendingTxOpts();
+  const txId = 'tx1136' as TxId;
+  const pendingTx = createMockPendingTxData({
+    type: TxType.CCTP_TO_EVM,
+    status: TxStatus.PENDING,
+  });
+  const resolvedTx = createMockPendingTxData({
+    type: TxType.CCTP_TO_EVM,
+    status: TxStatus.FAILED,
+  });
+  const calls: PendingTx[] = [];
+  const { promise: abortedP, resolve: aborted } = makePromiseKit<void>();
+  const { promise: watcherStartedP, resolve: watcherStarted } =
+    makePromiseKit<void>();
+
+  const startupProcessor = makeStartupPendingTxProcessor(
+    [{ blockHeight: 1000n, tx: { txId, ...pendingTx } }],
+    {
+      ...opts,
+      cosmosRpc: {
+        request: async () => ({
+          block: { header: { time: new Date(0).toISOString() } },
+        }),
+      } as any,
+    },
+    async (tx, handleOpts) => {
+      calls.push(tx);
+      assert(handleOpts.signal);
+      handleOpts.signal.addEventListener('abort', () => aborted());
+      watcherStarted();
+      await abortedP;
+    },
+  );
+
+  await watcherStartedP;
+  await startupProcessor.done;
+  t.is(calls.length, 1);
+  t.true(opts.pendingTxAbortControllers.has(txId));
+
+  await processPendingTxEvents(
+    [
+      createMockPendingTxEvent(
+        txId,
+        JSON.stringify(
+          createMockStreamCell([
+            JSON.stringify(marshaller.toCapData(resolvedTx)),
+          ]),
+        ),
+      ),
+    ],
+    async () => {
+      t.fail('live completion must not start a watcher');
+    },
+    opts,
+  );
+  await abortedP;
+
+  t.is(getResolvedTx(opts.kvStore, txId), TxStatus.FAILED);
+  t.false(opts.pendingTxAbortControllers.has(txId));
+});
+
+test('startup processing releases work-pool slots after watcher dispatch', async t => {
+  const opts = createMockPendingTxOpts();
+  const pendingTx = createMockPendingTxData({
+    type: TxType.CCTP_TO_EVM,
+    status: TxStatus.PENDING,
+  });
+  const records = Array.from({ length: 11 }, (_, index) => ({
+    blockHeight: 1000n,
+    tx: { txId: `tx-capacity-${index}` as TxId, ...pendingTx },
+  }));
+  const calls: PendingTx[] = [];
+  const { promise: releaseP, resolve: release } = makePromiseKit<void>();
+
+  const startupProcessor = makeStartupPendingTxProcessor(
+    records,
+    {
+      ...opts,
+      cosmosRpc: {
+        request: async () => ({
+          block: { header: { time: new Date(0).toISOString() } },
+        }),
+      } as any,
+    },
+    async tx => {
+      calls.push(tx);
+      await releaseP;
+    },
+  );
+
+  await startupProcessor.done;
+  await new Promise(resolve => setImmediate(resolve));
+
+  t.is(calls.length, records.length);
+  t.is(opts.pendingTxAbortControllers.size, records.length);
+
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  t.is(opts.pendingTxAbortControllers.size, 0);
+});
+
+test('live and historical pending for the same txId supplement with lookback', async t => {
+  const opts = createMockPendingTxOpts();
+  const txId = 'tx1137' as TxId;
+  const pendingTx = createMockPendingTxData({
+    type: TxType.GMP,
+    status: TxStatus.PENDING,
+  });
+  const calls: Array<{ tx: PendingTx; opts: any }> = [];
+  const { promise: releaseP, resolve: release } = makePromiseKit<void>();
+
+  await processPendingTxEvents(
+    [
+      createMockPendingTxEvent(
+        txId,
+        JSON.stringify(
+          createMockStreamCell([
+            JSON.stringify(marshaller.toCapData(pendingTx)),
+          ]),
+        ),
+      ),
+    ],
+    async (tx, handleOpts) => {
+      calls.push({ tx, opts: handleOpts });
+      await releaseP;
+    },
+    opts,
+  );
+
+  await makeStartupPendingTxProcessor(
+    [{ blockHeight: 1000n, tx: { txId, ...pendingTx } }],
+    {
+      ...opts,
+      cosmosRpc: {
+        request: async () => ({
+          block: { header: { time: new Date(0).toISOString() } },
+        }),
+      } as any,
+    },
+    async (tx, handleOpts) => {
+      calls.push({ tx, opts: handleOpts });
+    },
+  ).done;
+
+  t.is(calls.length, 2);
+  t.is(calls[1].opts.txTimestampMs, 0);
+  t.is(calls[1].opts.signal, calls[0].opts.signal);
+  release();
+  await releaseP;
+});
+
+test('historical pending supplements active live watcher with lookback', async t => {
+  const opts = createMockPendingTxOpts();
+  const txId = 'tx1139' as TxId;
+  const tx = {
+    txId,
+    ...createMockPendingTxData({
+      type: TxType.GMP,
+      status: TxStatus.PENDING,
+    }),
+  };
+  const calls: Array<{ opts: any }> = [];
+  const { promise: releaseP, resolve: release } = makePromiseKit<void>();
+
+  const liveP = startPendingTxIfCurrent(
+    tx,
+    'event',
+    opts,
+    async (_tx, handleOpts) => {
+      calls.push({ opts: handleOpts });
+      await releaseP;
+    },
+  );
+  await new Promise(resolve => setImmediate(resolve));
+
+  await startPendingTxIfCurrent(
+    tx,
+    'startup',
+    opts,
+    async (_tx, handleOpts) => {
+      calls.push({ opts: handleOpts });
+    },
+    { txTimestampMs: 123 },
+  );
+
+  t.is(calls.length, 2);
+  t.is(calls[1].opts.txTimestampMs, 123);
+  t.is(calls[1].opts.signal, calls[0].opts.signal);
+
+  release();
+  await liveP;
+});
+
+test('startPendingTxIfCurrent propagates watcher rejection', async t => {
+  const opts = createMockPendingTxOpts();
+  const txId = 'tx1138' as TxId;
+  const tx = {
+    txId,
+    ...createMockPendingTxData({
+      type: TxType.CCTP_TO_EVM,
+      status: TxStatus.PENDING,
+    }),
+  };
+  const err = Error('boom');
+
+  await t.throwsAsync(
+    startPendingTxIfCurrent(tx, 'event', opts, async () => {
+      throw err;
+    }),
+    { is: err },
+  );
+
+  t.false(opts.pendingTxAbortControllers.has(txId));
+});
+
+test('startPendingTxIfCurrent cleans up after synchronous watcher throw', async t => {
+  const opts = createMockPendingTxOpts();
+  const txId = 'tx1140' as TxId;
+  const tx = {
+    txId,
+    ...createMockPendingTxData({
+      type: TxType.CCTP_TO_EVM,
+      status: TxStatus.PENDING,
+    }),
+  };
+  const err = Error('sync boom');
+
+  await t.throwsAsync(
+    startPendingTxIfCurrent(tx, 'event', opts, () => {
+      throw err;
+    }),
+    { is: err },
+  );
+
+  t.false(opts.pendingTxAbortControllers.has(txId));
+});
+
 // --- Unit tests for handlePendingTx ---
 test('handlePendingTx prints error for unsupported transaction type', async t => {
   const mockLog = () => {};
@@ -196,6 +643,201 @@ test('handlePendingTx prints error for unsupported transaction type', async t =>
       `🚨 [${unsupportedTx.txId}] No monitor registered for tx type: ${unsupportedTx.type}`,
     ],
   ]);
+});
+
+test('handlePendingTx fast-paths a cached derivedOutcome and skips the watcher', async t => {
+  const opts = createMockPendingTxOpts();
+  const submittedOffers: any[] = [];
+  const originalExecuteOffer = opts.signingSmartWalletKit.executeOffer;
+  // Capture every offer submitted via the resolver path.
+  (opts.signingSmartWalletKit as any).executeOffer = async (
+    offerSpec: any,
+    fee: any,
+  ) => {
+    submittedOffers.push(offerSpec);
+    return originalExecuteOffer(offerSpec, fee);
+  };
+
+  const txId = 'tx42' as TxId;
+  setDerivedOutcome(opts.kvStore, txId, {
+    status: TxStatus.SUCCESS,
+    txHash: '0xcafef00d',
+  });
+
+  // The fast path only reads tx.txId off this record; type is irrelevant
+  // because the monitor is skipped.
+  const fakeTx = {
+    txId,
+    type: TxType.CCTP_TO_EVM,
+    status: TxStatus.PENDING,
+    amount: 1n,
+    destinationAddress: 'eip155:1:0x0000000000000000000000000000000000000000',
+  } as unknown as PendingTx;
+
+  await handlePendingTx(fakeTx, opts);
+
+  t.is(submittedOffers.length, 1, 'submitted exactly one resolver offer');
+  t.is(submittedOffers[0].offerArgs.txId, txId);
+  t.is(submittedOffers[0].offerArgs.status, TxStatus.SUCCESS);
+  // After successful settlement the cache is promoted derivedOutcome→resolved.
+  t.is(getDerivedOutcome(opts.kvStore, txId), undefined);
+  t.is(getResolvedTx(opts.kvStore, txId), TxStatus.SUCCESS);
+});
+
+test('handlePendingTx submits one resolver offer for concurrent settlements', async t => {
+  const opts = createMockPendingTxOpts();
+  const { promise: offerStartedP, resolve: offerStarted } =
+    makePromiseKit<void>();
+  const { promise: releaseOfferP, resolve: releaseOffer } =
+    makePromiseKit<void>();
+  const submittedOffers: any[] = [];
+  const originalExecuteOffer = opts.signingSmartWalletKit.executeOffer;
+  (opts.signingSmartWalletKit as any).executeOffer = async (
+    offerSpec: any,
+    fee: any,
+  ) => {
+    submittedOffers.push(offerSpec);
+    offerStarted();
+    await releaseOfferP;
+    return originalExecuteOffer(offerSpec, fee);
+  };
+
+  const txId = 'tx43' as TxId;
+  setDerivedOutcome(opts.kvStore, txId, {
+    status: TxStatus.SUCCESS,
+    txHash: '0xcafef00d',
+  });
+  const fakeTx = {
+    txId,
+    type: TxType.CCTP_TO_EVM,
+    status: TxStatus.PENDING,
+    amount: 1n,
+    destinationAddress: 'eip155:1:0x0000000000000000000000000000000000000000',
+  } as unknown as PendingTx;
+
+  const firstP = handlePendingTx(fakeTx, opts);
+  await offerStartedP;
+  const secondP = handlePendingTx(fakeTx, opts);
+  await new Promise(resolve => setImmediate(resolve));
+
+  t.is(submittedOffers.length, 1, 'second settlement joined the first');
+
+  releaseOffer();
+  await Promise.all([firstP, secondP]);
+  t.is(getDerivedOutcome(opts.kvStore, txId), undefined);
+  t.is(getResolvedTx(opts.kvStore, txId), TxStatus.SUCCESS);
+});
+
+test('settleWatcherResult skips already resolved settlements', async t => {
+  const opts = createMockPendingTxOpts();
+  const submittedOffers: any[] = [];
+  const originalExecuteOffer = opts.signingSmartWalletKit.executeOffer;
+  (opts.signingSmartWalletKit as any).executeOffer = async (
+    offerSpec: any,
+    fee: any,
+  ) => {
+    submittedOffers.push(offerSpec);
+    return originalExecuteOffer(offerSpec, fee);
+  };
+
+  const txId = 'tx44' as TxId;
+  const result = {
+    settled: true,
+    success: true,
+    txHash: '0xcafef00d',
+  };
+  await settleWatcherResult(opts, txId, result, 'first', () => {});
+  await settleWatcherResult(opts, txId, result, 'second', () => {});
+
+  t.is(submittedOffers.length, 1);
+  t.is(getResolvedTx(opts.kvStore, txId), TxStatus.SUCCESS);
+});
+
+const immediateSetTimeout: typeof globalThis.setTimeout = ((
+  fn: (...args: any[]) => void,
+) => {
+  void Promise.resolve().then(() => fn());
+  return 0 as unknown as ReturnType<typeof globalThis.setTimeout>;
+}) as any;
+
+const immediateMakeAbortController = prepareAbortController({
+  setTimeout: immediateSetTimeout,
+});
+
+test('watchWithRetry retries on transport error then succeeds', async t => {
+  let attempts = 0;
+  await watchWithRetry(
+    async () => {
+      attempts += 1;
+      if (attempts < 3) throw new WatcherTransportError('boom');
+    },
+    { makeAbortController: immediateMakeAbortController },
+  );
+  t.is(attempts, 3);
+});
+
+test('watchWithRetry rethrows non-transport errors immediately', async t => {
+  let attempts = 0;
+  const otherErr = new Error('not a transport failure');
+  await t.throwsAsync(
+    watchWithRetry(
+      async () => {
+        attempts += 1;
+        throw otherErr;
+      },
+      { makeAbortController: immediateMakeAbortController },
+    ),
+    { is: otherErr },
+  );
+  t.is(attempts, 1);
+});
+
+test('watchWithRetry rethrows transport error after exhausting limit', async t => {
+  let attempts = 0;
+  await t.throwsAsync(
+    watchWithRetry(
+      async () => {
+        attempts += 1;
+        throw new WatcherTransportError('boom');
+      },
+      { makeAbortController: immediateMakeAbortController, limit: 2 },
+    ),
+    { instanceOf: WatcherTransportError },
+  );
+  t.is(attempts, 3); // initial + 2 retries
+});
+
+test('watchWithRetry exits cleanly when signal aborts during backoff', async t => {
+  const ac = new AbortController();
+  let attempts = 0;
+  const { promise: sleepStarted, resolve: startSleep } = makePromiseKit();
+  const { promise: sleepEnded, resolve: endSleep } = makePromiseKit();
+  const mockSetTimeout: typeof globalThis.setTimeout = ((
+    fn: (...args: any[]) => void,
+    _ms: number,
+  ) => {
+    startSleep(null);
+    void sleepEnded.then(() => fn());
+    return 0;
+  }) as any;
+  const result = watchWithRetry(
+    async () => {
+      attempts += 1;
+      throw new WatcherTransportError('boom');
+    },
+    {
+      makeAbortController: prepareAbortController({
+        setTimeout: mockSetTimeout,
+      }),
+      signal: ac.signal,
+    },
+  );
+  // Abort inside the sleep (after it starts but before it ends).
+  await sleepStarted;
+  ac.abort();
+  endSleep(null);
+  await result; // resolves cleanly, does not throw
+  t.is(attempts, 1);
 });
 
 test('resolves a 31 min old pending CCTP transaction in lookback mode', async t => {
@@ -594,19 +1236,19 @@ test('processInitialPendingTransactions handles transactions with lookback', asy
     } as any,
   };
 
-  await processInitialPendingTransactions(
+  await makeStartupPendingTxProcessor(
     pendingTxRecords,
     txPowers,
     mockHandlePendingTx,
-  );
+  ).done;
 
   // Wait for async operations to complete
   await new Promise(resolve => setTimeout(resolve, 50));
 
   t.is(handledCalls.length, 1);
   t.deepEqual(logs, [
-    'Processing 1 pending transactions',
     `Processing pending tx ${txId} with lookback`,
+    'Recovered pending tx [object Object]',
     'Processing old tx',
   ]);
 });
@@ -654,21 +1296,56 @@ test('processInitialPendingTransactions handles transactions with age < 20min in
     log: (...args: unknown[]) => logs.push(args.join(' ')),
   };
 
-  await processInitialPendingTransactions(
+  await makeStartupPendingTxProcessor(
     pendingTxRecords,
     txPowers,
     mockHandlePendingTx,
-  );
+  ).done;
 
   // Wait for async operations to complete
   await new Promise(resolve => setTimeout(resolve, 50));
 
   t.is(handledCalls.length, 1);
   t.deepEqual(logs, [
-    'Processing 1 pending transactions',
     `Processing pending tx ${txId} with lookback`,
+    'Recovered pending tx [object Object]',
     'Processing old tx',
   ]);
+});
+
+test('makeProcessInitialPendingTransactions reuses block timestamp cache', async t => {
+  const opts = createMockPendingTxOpts();
+  const handledTxs: PendingTx[] = [];
+  let blockRequests = 0;
+  const txData = createMockPendingTxData({
+    type: TxType.GMP,
+    status: TxStatus.PENDING,
+  });
+
+  await makeStartupPendingTxProcessor(
+    [
+      { blockHeight: 1000n, tx: { txId: 'tx1141' as TxId, ...txData } },
+      { blockHeight: 1000n, tx: { txId: 'tx1142' as TxId, ...txData } },
+    ],
+    {
+      ...opts,
+      cosmosRpc: {
+        request: async () => {
+          blockRequests += 1;
+          return {
+            block: { header: { time: new Date(0).toISOString() } },
+          };
+        },
+      } as any,
+    },
+    async tx => {
+      handledTxs.push(tx);
+    },
+  ).done;
+  await new Promise(resolve => setImmediate(resolve));
+
+  t.is(blockRequests, 1);
+  t.deepEqual(handledTxs.map(tx => tx.txId).sort(), ['tx1141', 'tx1142']);
 });
 
 test('GMP monitor does not resolve transaction twice when live mode completes before lookback', async t => {
@@ -795,6 +1472,7 @@ const FAILED_TX_SOURCE =
   'cosmos:agoric-3:agoric18d47rcfj0g4r7j7yvypm44kqczl4jrft6up233p9zv95p8ut49mqufghzh';
 const FAILED_TX_TIME_MS = 1700000000; // 2023-11-14T22:13:20Z
 const FAILED_TX_LATEST_BLOCK = 1_450_031;
+const BLOCK_NUMBER_BUFFER = 5000;
 
 /** Hex-encode an ASCII string (e.g. 'tx553' → '7478353533'). */
 const asciiToHex = (s: string) =>
@@ -855,7 +1533,11 @@ const makeFailedTxTestContext = ({
   const opts = createMockPendingTxOpts();
   const mockProvider = opts.evmProviders[chainId] as any;
 
-  mockProvider.getBlockNumber = async () => FAILED_TX_LATEST_BLOCK;
+  // Bumped above receipt.blockNumber so the polling waitForConfirmations
+  // helper observes enough confirmations on any chain (Arbitrum needs ~2000;
+  // 5000 is a safe buffer).
+  mockProvider.getBlockNumber = async () =>
+    FAILED_TX_LATEST_BLOCK + BLOCK_NUMBER_BUFFER;
   mockProvider.getBlock = async (blockNumber: number) => {
     const blocksAgo = FAILED_TX_LATEST_BLOCK - blockNumber;
     const ts = FAILED_TX_TIME_MS - blocksAgo * avgBlockTimeMs;
@@ -872,7 +1554,9 @@ const makeFailedTxTestContext = ({
         // Emit the correct block number so waitForBlock resolves deterministically
         on: (evt: any, listener: Function) => {
           if (evt === 'block') {
-            queueMicrotask(() => listener(FAILED_TX_LATEST_BLOCK + 1));
+            queueMicrotask(() =>
+              listener(FAILED_TX_LATEST_BLOCK + BLOCK_NUMBER_BUFFER + 1),
+            );
           }
         },
         getTransactionReceipt: async () => ({
@@ -881,7 +1565,7 @@ const makeFailedTxTestContext = ({
           transactionHash: failedTxHash,
         }),
         ...extra,
-      }) as unknown as WebSocketProvider,
+      }) as unknown as ReconnectingEvmProvider,
   );
 
   const ctxWithFetch = harden({

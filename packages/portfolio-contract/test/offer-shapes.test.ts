@@ -3,6 +3,13 @@ import { test } from '@agoric/zoe/tools/prepare-test-env-ava.js';
 
 import { AmountMath, makeIssuerKit } from '@agoric/ertp';
 import {
+  type PortfolioAgentStatus,
+  type PortfolioPermissions,
+  type PortfolioPermissionsExt,
+  PortfolioPermissionsExtShape,
+  PortfolioPermissionsShape,
+} from '@agoric/portfolio-api';
+import {
   TxStatus,
   TxType,
   type PublishedTx,
@@ -10,13 +17,17 @@ import {
 import { withAmountUtils } from '@agoric/zoe/tools/test-utils.js';
 import { matches, mustMatch } from '@endo/patterns';
 import { PublishedTxShape } from '../src/resolver/types.ts';
-import { makeOfferArgsShapes } from '../src/type-guards-steps.ts';
+import {
+  makeOfferArgsShapes,
+  MAX_PLAN_STEPS,
+} from '../src/type-guards-steps.ts';
 import {
   FlowDetailShape,
   FlowStatusShape,
   FlowStepsShape,
   makeProposalShapes,
   PoolKeyShapeExt,
+  PortfolioAgentStatusShape,
   PortfolioStatusShapeExt,
   PositionStatusShape,
   TargetAllocationShape,
@@ -111,22 +122,139 @@ test('ProposalShapes', t => {
   }
 });
 
-test('offerArgs can carry fee', t => {
+test('plans can carry fee', t => {
   const shapes = makeOfferArgsShapes(USDC);
   const [amount, fee] = [usdc(200n), bld.make(100n)];
   const specimen = harden({
     flow: [{ src: '@noble', dest: '@Arbitrum', amount, fee }],
   });
-  t.notThrows(() => mustMatch(specimen, shapes.rebalance));
+  t.notThrows(() => mustMatch(specimen, shapes.plan));
 });
 
-test('offerArgs can carry usdnOut', t => {
+test('offers cannot carry a plan', t => {
+  // Only the planner and delegated agents supply plans.
+  const shapes = makeOfferArgsShapes(USDC);
+  const amount = usdc(1n);
+  const flow = [{ src: '<Deposit>', dest: '@agoric', amount }];
+  for (const name of ['openPortfolio', 'rebalance', 'deposit'] as const) {
+    t.throws(
+      () => mustMatch(harden({ flow }), shapes[name]),
+      { message: /flow/ },
+      name,
+    );
+    t.throws(
+      () => mustMatch(harden({ flow: [] }), shapes[name]),
+      { message: /flow/ },
+      `${name}: even an empty plan`,
+    );
+  }
+  t.notThrows(() =>
+    mustMatch(harden({ targetAllocation: { USDN: 1n } }), shapes.rebalance),
+  );
+  t.notThrows(() => mustMatch(harden({}), shapes.deposit));
+});
+
+test('plans are limited to 30 movements', t => {
+  const shapes = makeOfferArgsShapes(USDC);
+  const movement = harden({
+    src: '@noble',
+    dest: 'Aave_Arbitrum',
+    amount: usdc(1n),
+  });
+
+  t.notThrows(() =>
+    mustMatch(harden({ flow: Array(30).fill(movement) }), shapes.plan),
+  );
+  t.throws(
+    () => mustMatch(harden({ flow: Array(31).fill(movement) }), shapes.plan),
+    {
+      message: /Array length 31 must be <= limit 30/,
+    },
+  );
+});
+
+test('plan dependency lists are limited to 29 steps', t => {
+  const { plan } = makeOfferArgsShapes(USDC);
+
+  t.notThrows(() =>
+    mustMatch(harden({ flow: [], order: [[0, Array(29).fill(0)]] }), plan),
+  );
+  t.throws(
+    () =>
+      mustMatch(harden({ flow: [], order: [[0, Array(30).fill(0)]] }), plan),
+    { message: /Array length 30 must be <= limit 29/ },
+  );
+});
+
+test('plan order is limited to 30 entries', t => {
+  const { plan } = makeOfferArgsShapes(USDC);
+  const entry = harden([0, []]);
+  t.notThrows(() =>
+    mustMatch(harden({ flow: [], order: Array(30).fill(entry) }), plan),
+  );
+  t.throws(
+    () => mustMatch(harden({ flow: [], order: Array(31).fill(entry) }), plan),
+    {
+      message: /Array length 31 must be <= limit 30/,
+    },
+  );
+});
+
+test('plans can carry usdnOut', t => {
   const shapes = makeOfferArgsShapes(USDC);
   const [amount, detail] = [usdc(200n), { usdnOut: 198n }];
   const specimen = harden({
     flow: [{ src: '@noble', dest: 'USDN', amount, detail }],
   });
-  t.notThrows(() => mustMatch(specimen, shapes.rebalance));
+  t.notThrows(() => mustMatch(specimen, shapes.plan));
+});
+
+test('plans select reward claim evidence and swap instructions', t => {
+  const shapes = makeOfferArgsShapes(USDC);
+  const specimen = harden({
+    flow: [
+      {
+        src: '@Base',
+        dest: '@Base',
+        amount: usdc(0n),
+        claimRewards: { protocol: 'merkl', index: 0 },
+      },
+      {
+        src: '@Base',
+        dest: '@Base',
+        amount: usdc(200n),
+        swap: { provider: '1inch', index: 0 },
+      },
+    ],
+    order: [[1, [0]]],
+  });
+  t.notThrows(() => mustMatch(specimen, shapes.plan));
+
+  // Execution details only come from signed evidence, never from the plan.
+  for (const [name, step] of Object.entries({
+    oldClaim: {
+      ...specimen.flow[0],
+      claimRewards: { tokens: [], minAmounts: [] },
+    },
+    claimProof: {
+      ...specimen.flow[0],
+      claimRewards: { protocol: 'merkl', index: 0, proofs: [] },
+    },
+    unknownProtocol: {
+      ...specimen.flow[0],
+      claimRewards: { protocol: 'morpho', index: 0 },
+    },
+    swapRoute: {
+      ...specimen.flow[1],
+      swap: { provider: '1inch', index: 0, data: '0xdeadbeef' },
+    },
+    negativeIndex: {
+      ...specimen.flow[1],
+      swap: { provider: '1inch', index: -1 },
+    },
+  })) {
+    t.false(matches(harden({ flow: [step] }), shapes.plan), name);
+  }
 });
 
 test('movementDescShape allows unknown additional properties', t => {
@@ -173,6 +301,98 @@ test('PoolKeyExt shapes accept future pool keys', t => {
   t.notThrows(() => mustMatch(statusWithFutureKeys, PortfolioStatusShapeExt));
 });
 
+test('PortfolioPermissionsShape', t => {
+  const passCases = harden({
+    empty: {},
+    allocationOnly: {
+      allocation: true,
+    },
+    rebalanceOnly: {
+      rebalance: true,
+    },
+  } satisfies Record<string, PortfolioPermissions>);
+  const failCases = harden({
+    futurePermission: {
+      allocation: true,
+      futurePermission: false,
+    },
+    futureObject: {
+      future: { size: 1 },
+    },
+  }) satisfies Record<string, PortfolioPermissionsExt>;
+
+  t.log('good:', Object.keys(passCases).join(', '));
+  t.log('bad:', Object.keys(failCases).join(', '));
+  for (const [name, specimen] of Object.entries(passCases)) {
+    t.notThrows(() => mustMatch(specimen, PortfolioPermissionsShape), name);
+  }
+  for (const [name, specimen] of Object.entries(failCases)) {
+    t.false(matches(specimen, PortfolioPermissionsShape), name);
+  }
+});
+
+test('PortfolioPermissionsExtShape', t => {
+  const passCases = harden({
+    empty: {},
+    futurePermission: {
+      allocation: true,
+      futurePermission: false,
+    },
+    futureObject: {
+      future: { size: 1 },
+    },
+  }) satisfies Record<string, PortfolioPermissionsExt>;
+  const failCases = harden({});
+
+  t.log('good:', Object.keys(passCases).join(', '));
+  t.log('bad:', Object.keys(failCases).join(', '));
+  for (const [name, specimen] of Object.entries(passCases)) {
+    t.notThrows(() => mustMatch(specimen, PortfolioPermissionsExtShape), name);
+  }
+  for (const [name, specimen] of Object.entries(failCases)) {
+    t.false(matches(specimen, PortfolioPermissionsExtShape), name);
+  }
+});
+
+test('PortfolioAgentStatusShape allows upgraded permission bags', t => {
+  const passCases = harden({
+    futurePermission: {
+      grantee: 'agoric1test',
+      permissions: { futurePermission: true },
+      state: 'active',
+      updatedAtPolicyVersion: 0,
+    },
+  } satisfies Record<string, PortfolioAgentStatus>);
+  const failCases = harden({});
+
+  t.log('good:', Object.keys(passCases).join(', '));
+  t.log('bad:', Object.keys(failCases).join(', '));
+  for (const [name, specimen] of Object.entries(passCases)) {
+    t.notThrows(() => mustMatch(specimen, PortfolioAgentStatusShape), name);
+  }
+  for (const [name, specimen] of Object.entries(failCases)) {
+    t.false(matches(specimen, PortfolioAgentStatusShape), name);
+  }
+});
+
+test('portfolio agent status shape allows future top-level fields', t => {
+  t.notThrows(
+    () =>
+      mustMatch(
+        harden({
+          grantee: 'agoric1test',
+          permissions: { allocation: true },
+          state: 'active',
+          updatedAtPolicyVersion: 1,
+          expiresAt: 1234567890,
+          revokedBy: 'agoric1admin',
+        }),
+        PortfolioAgentStatusShape,
+      ),
+    'agent status should allow additional top-level fields',
+  );
+});
+
 test('numeric position references are rejected', t => {
   const shapes = makeOfferArgsShapes(USDC);
   const amount = usdc(200n);
@@ -182,8 +402,8 @@ test('numeric position references are rejected', t => {
     flow: [{ src: '@noble', dest: 42, amount }],
   });
 
-  t.throws(() => mustMatch(specimenWithNumber, shapes.rebalance), {
-    message: /Must match one of/,
+  t.throws(() => mustMatch(specimenWithNumber, shapes.plan), {
+    message: /dest: number 42 - Must be a string/,
   });
 });
 
@@ -218,6 +438,11 @@ test('vstorage flow type matches shape', t => {
       where: '@Arbitrum',
       type: 'deposit',
       amount,
+    },
+    rebalanceWithAgent: {
+      state: 'done',
+      type: 'rebalance',
+      agent: 'agent1',
     },
   });
 
@@ -346,6 +571,55 @@ test('vstorage flow detail type matches shape', t => {
       amount: usdc(1n),
       toChain: 'noble',
     },
+    rebalanceWithAgent: {
+      type: 'rebalance',
+      agent: 'agent1',
+    },
+    rebalanceWithPendingInitiatingOperation: {
+      type: 'rebalance',
+      agent: 'agent1',
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'pending',
+      },
+    },
+    rebalanceWithOkInitiatingOperation: {
+      type: 'rebalance',
+      agent: 'agent1',
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'ok',
+        result: { policyVersion: 3 },
+      },
+    },
+    rebalanceWithErrorInitiatingOperation: {
+      type: 'rebalance',
+      agent: 'agent1',
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'error',
+        error: 'mandate rejected',
+      },
+    },
+    depositWithOkOpenPortfolioInitiatingOperation: {
+      type: 'deposit',
+      amount: usdc(1n),
+      initiatingOperation: {
+        type: 'openPortfolio',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'ok',
+        result: { policyVersion: 1 },
+      },
+    },
+    delegatedClaimRewards: {
+      type: 'claimRewards',
+      agent: 'agent1',
+      agentMemo: 'memo',
+      createdAtPolicyVersion: 3,
+    },
   });
 
   const failCases = harden({
@@ -358,6 +632,79 @@ test('vstorage flow detail type matches shape', t => {
       type: 'withdraw',
       amount: usdc(1n),
       toChain: 123,
+    },
+    initiatingOperationOkMissingResult: {
+      type: 'rebalance',
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'ok',
+      },
+    },
+    initiatingOperationErrorMissingError: {
+      type: 'rebalance',
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'error',
+      },
+    },
+    depositWithSetTargetAllocationInitiatingOperation: {
+      type: 'deposit',
+      amount: usdc(1n),
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'ok',
+        result: { policyVersion: 1 },
+      },
+    },
+    rebalanceWithOpenPortfolioInitiatingOperation: {
+      type: 'rebalance',
+      initiatingOperation: {
+        type: 'openPortfolio',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'ok',
+        result: { policyVersion: 1 },
+      },
+    },
+    initiatingOperationPendingWithResult: {
+      type: 'rebalance',
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'pending',
+        result: { policyVersion: 1 },
+      },
+    },
+    initiatingOperationOkWithError: {
+      type: 'rebalance',
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'ok',
+        result: { policyVersion: 1 },
+        error: 'unexpected',
+      },
+    },
+    withdrawWithInitiatingOperation: {
+      type: 'withdraw',
+      amount: usdc(1n),
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'ok',
+        result: { policyVersion: 1 },
+      },
+    },
+    claimRewardsWithInitiatingOperation: {
+      type: 'claimRewards',
+      initiatingOperation: {
+        type: 'setTargetAllocation',
+        targetAllocation: { Aave_Ethereum: 10000n },
+        status: 'ok',
+        result: { policyVersion: 1 },
+      },
     },
   });
 
@@ -633,5 +980,233 @@ test('TargetAllocation to USDC expressed as @Chain', t => {
 
   for (const [name, targetAllocation] of entries(failCases)) {
     t.false(matches(targetAllocation, TargetAllocationShape), `fail: ${name}`);
+  }
+});
+
+test('movement Shape accepts additive withdraw params and requires an amount', t => {
+  const { movementDescShape: shape } = makeOfferArgsShapes(USDC);
+  const base = {
+    src: 'ERC4626_morphoGauntletUsdcPrimeV2_Base',
+    dest: '@Base',
+    withdraw: { max: true },
+    amount: usdc(0n),
+  };
+  for (const specimen of [
+    base,
+    { ...base, withdraw: {} },
+    { ...base, withdraw: { amountOfShares: 0n } },
+    { ...base, withdraw: { max: false } },
+    {
+      ...base,
+      amount: usdc(100n),
+      fee: bld.make(100n),
+      detail: { evmGas: 1n },
+      futureField: true,
+    },
+  ])
+    t.notThrows(() => mustMatch(harden(specimen), shape));
+  for (const [name, specimen] of Object.entries({
+    missingAmount: { ...base, amount: undefined },
+    badAmount: { ...base, amount: 'MAX' },
+    invalidMax: { ...base, withdraw: { max: 'yes' } },
+    negativeSrcAmount: { ...base, withdraw: { amountOfShares: -1n } },
+    invalidSrcAmount: { ...base, withdraw: { amountOfShares: 123 } },
+    bothWithdrawOptions: {
+      ...base,
+      withdraw: { max: false, amountOfShares: 0n },
+    },
+    obsoleteToken: { ...base, withdraw: { srcToken: `0x${'1'.repeat(40)}` } },
+    obsoleteKind: { ...base, withdraw: { srcKind: 'shares' } },
+    obsoleteAmount: { ...base, withdraw: { srcAmount: 0n } },
+    unknownOption: { ...base, withdraw: { max: true, force: true } },
+    badFee: { ...base, fee: '100' },
+    badDetail: { ...base, detail: { evmGas: -1n } },
+  }))
+    t.false(matches(harden(specimen), shape), name);
+});
+
+test('plan Shape accepts additive withdraw params', t => {
+  const shapes = makeOfferArgsShapes(USDC);
+  const specimen = harden({
+    flow: [
+      {
+        src: 'ERC4626_morphoGauntletUsdcPrimeV2_Base',
+        dest: '@Base',
+        withdraw: { max: true },
+        amount: usdc(0n),
+      },
+    ],
+  });
+  t.true(matches(specimen, shapes.plan));
+});
+
+test('movement Ext Shape accepts future places while validating known withdrawal fields', t => {
+  const { movementDescShapeExt: shape, movementDescShape } =
+    makeOfferArgsShapes(USDC);
+  const base = {
+    src: 'FutureVault_FutureChain',
+    dest: '@FutureChain',
+    amount: usdc(1n),
+  };
+  for (const fields of [
+    {},
+    { withdraw: {} },
+    { withdraw: { max: false } },
+    { withdraw: { max: true } },
+    { fee: bld.make(1n), detail: { gas: 1n }, futureField: { version: 2 } },
+  ]) {
+    const specimen = harden({ ...base, ...fields });
+    t.notThrows(() => mustMatch(specimen, shape));
+    t.false(matches(specimen, movementDescShape));
+  }
+  t.true(
+    matches(
+      harden({
+        src: 'Aave_Base',
+        dest: '@Base',
+        amount: usdc(1n),
+        withdraw: { max: true },
+      }),
+      shape,
+    ),
+  );
+  for (const [name, fields] of Object.entries({
+    missingAmount: { amount: undefined },
+    invalidAmount: { amount: 'MAX' },
+    wrongBrand: { amount: bld.make(1n) },
+    negativeAmount: { amount: { brand: USDC, value: -1n } },
+    badSource: { src: 1 },
+    badDest: { dest: 1 },
+    badFee: { fee: 1n },
+    badDetail: { detail: { gas: '1' } },
+    badMax: { withdraw: { max: 'yes' } },
+    badKind: { withdraw: { srcKind: 'reward' } },
+    badToken: { withdraw: { srcToken: 1n } },
+    negativeSourceAmount: { withdraw: { amountOfShares: -1n } },
+    badSourceAmount: { withdraw: { amountOfShares: 1 } },
+    bothWithdrawOptions: { withdraw: { max: true, amountOfShares: 0n } },
+    unknownWithdrawalField: { withdraw: { force: true } },
+  })) {
+    t.false(matches(harden({ ...base, ...fields }), shape), name);
+  }
+  t.false(
+    matches(
+      harden({ src: base.src, dest: base.dest, withdraw: { max: true } }),
+      shape,
+    ),
+  );
+});
+
+test('plan Ext Shape accepts mixed withdrawals and extensions while preserving plan limits', t => {
+  const { planShapeExt: shape } = makeOfferArgsShapes(USDC);
+  const exact = { src: '@Base', dest: 'Aave_Base', amount: usdc(1n) };
+  const maximum = {
+    src: 'FutureVault_FutureChain',
+    dest: '@FutureChain',
+    amount: usdc(0n),
+    withdraw: { max: true },
+    futureField: true,
+  };
+  t.notThrows(() =>
+    mustMatch(
+      harden({
+        flow: [exact, maximum],
+        order: [[1, [0]]],
+        futurePlanField: true,
+      }),
+      shape,
+    ),
+  );
+  t.true(matches(harden({ flow: [] }), shape));
+  t.true(matches(harden({ flow: Array(MAX_PLAN_STEPS).fill(maximum) }), shape));
+  for (const [name, specimen] of Object.entries({
+    tooManySteps: { flow: Array(MAX_PLAN_STEPS + 1).fill(maximum) },
+    tooManyDependencies: {
+      flow: [],
+      order: Array(MAX_PLAN_STEPS + 1).fill([0, []]),
+    },
+    tooManyPrerequisites: {
+      flow: [],
+      order: [[0, Array(MAX_PLAN_STEPS).fill(0)]],
+    },
+    invalidOrder: { flow: [], order: [[0, ['1']]] },
+    missingAmount: {
+      flow: [{ src: maximum.src, dest: maximum.dest, withdraw: { max: true } }],
+    },
+    invalidWithdrawal: { flow: [{ ...maximum, withdraw: { max: 1 } }] },
+  })) {
+    t.false(matches(harden(specimen), shape), name);
+  }
+});
+
+test('Ext acceptance does not enable future places at current offer boundaries', t => {
+  const shapes = makeOfferArgsShapes(USDC);
+  const futurePlan = harden({
+    flow: [
+      {
+        src: 'FutureVault_FutureChain',
+        dest: '@FutureChain',
+        amount: usdc(1n),
+        withdraw: { max: true },
+      },
+    ],
+  });
+  t.true(matches(futurePlan, shapes.planShapeExt));
+  for (const shape of [
+    shapes.plan,
+    shapes.deposit,
+    shapes.openPortfolio,
+    shapes.rebalance,
+  ]) {
+    t.false(matches(futurePlan, shape));
+  }
+  const extendedKnownPlan = harden({
+    flow: [
+      {
+        src: 'Aave_Base',
+        dest: '@Base',
+        amount: usdc(1n),
+        withdraw: { max: true },
+      },
+    ],
+    futurePlanField: true,
+  });
+  t.true(matches(extendedKnownPlan, shapes.planShapeExt));
+  t.false(matches(extendedKnownPlan, shapes.plan));
+});
+
+test('supported plans retain structural checks through Ext foundations', t => {
+  const shapes = makeOfferArgsShapes(USDC);
+  const movement = {
+    src: 'Aave_Base',
+    dest: '@Base',
+    amount: usdc(1n),
+    withdraw: { amountOfShares: 0n },
+    futureMovementField: true,
+  };
+  t.true(
+    matches(
+      harden({ flow: Array(MAX_PLAN_STEPS).fill(movement) }),
+      shapes.plan,
+    ),
+  );
+  for (const specimen of [
+    { flow: Array(MAX_PLAN_STEPS + 1).fill(movement) },
+    { flow: [{ ...movement, amount: bld.make(1n) }] },
+    { flow: [{ ...movement, withdraw: { amountOfShares: -1n } }] },
+    { flow: [{ ...movement, fee: 1n }] },
+    { flow: [{ ...movement, detail: { gas: -1n } }] },
+  ]) {
+    t.false(matches(harden(specimen), shapes.plan));
+  }
+  for (const shape of [shapes.plan, shapes.planShapeExt]) {
+    t.true(matches(harden({ flow: [movement], order: [[0, []]] }), shape));
+    for (const order of [
+      [[0, ['1']]],
+      Array(MAX_PLAN_STEPS + 1).fill([0, []]),
+      [[0, Array(MAX_PLAN_STEPS).fill(0)]],
+    ]) {
+      t.false(matches(harden({ flow: [movement], order }), shape));
+    }
   }
 });

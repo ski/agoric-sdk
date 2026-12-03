@@ -10,7 +10,7 @@
  * There are separate data structures to map them to functional interfaces for
  * interoperation.
  *
- * @enum {(typeof InstrumentId)[keyof typeof InstrumentId]}
+ * @typedef {(typeof InstrumentId)[keyof typeof InstrumentId]} InstrumentId
  */
 export const InstrumentId = /** @type {const} */ ({
   Aave_Arbitrum: 'Aave_Arbitrum',
@@ -63,6 +63,31 @@ export const InstrumentId = /** @type {const} */ ({
   ERC4626_morphoHyperithmUsdc_Arbitrum: 'ERC4626_morphoHyperithmUsdc_Arbitrum',
   ERC4626_morphoGauntletUsdcPrime_Optimism:
     'ERC4626_morphoGauntletUsdcPrime_Optimism',
+  ERC4626_morphoGauntletUsdcPrime_Ethereum:
+    'ERC4626_morphoGauntletUsdcPrime_Ethereum',
+  ERC4626_morphoEthenaSteakhouseUsdc_Base:
+    'ERC4626_morphoEthenaSteakhouseUsdc_Base',
+  ERC4626_morphoKpkUsdcPrime_Ethereum: 'ERC4626_morphoKpkUsdcPrime_Ethereum',
+  ERC4626_morphoRockawayxUsdcYield_Ethereum:
+    'ERC4626_morphoRockawayxUsdcYield_Ethereum',
+  ERC4626_morphoHumaUsdcMain_Ethereum: 'ERC4626_morphoHumaUsdcMain_Ethereum',
+  ERC4626_morphoSteakhouseHighYieldUsdcEdition_Base:
+    'ERC4626_morphoSteakhouseHighYieldUsdcEdition_Base',
+  ERC4626_morphoSteakhousePrimeUsdc_Ethereum:
+    'ERC4626_morphoSteakhousePrimeUsdc_Ethereum',
+  ERC4626_morphoSteakhouseConfidentialPrimeUsdc_Ethereum:
+    'ERC4626_morphoSteakhouseConfidentialPrimeUsdc_Ethereum',
+  ERC4626_morphoGauntletUsdcPrimeV2_Base:
+    'ERC4626_morphoGauntletUsdcPrimeV2_Base',
+  ERC4626_morphoGauntletUsdcFrontier_Base:
+    'ERC4626_morphoGauntletUsdcFrontier_Base',
+  ERC4626_morphoReEcosystemVault_Ethereum:
+    'ERC4626_morphoReEcosystemVault_Ethereum',
+  ERC4626_morphoApyxUsdc_Ethereum: 'ERC4626_morphoApyxUsdc_Ethereum',
+  ERC4626_morphoRockawayxToriEcosystem_Ethereum:
+    'ERC4626_morphoRockawayxToriEcosystem_Ethereum',
+  ERC4626_morphoRockawayxFxProtocolEcosystemUsdc_Ethereum:
+    'ERC4626_morphoRockawayxFxProtocolEcosystemUsdc_Ethereum',
   USDN: 'USDN',
   USDNVault: 'USDNVault',
 });

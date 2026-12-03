@@ -14,7 +14,10 @@ export {
   loadSwingsetConfigFile,
   normalizeConfig,
 } from './controller/swingset-config-node.js';
-export { upgradeSwingset } from './controller/upgradeSwingset.js';
+export {
+  upgradeSwingset,
+  applyVatOptionUpdates,
+} from './controller/upgradeSwingset.js';
 export {
   buildMailboxStateMap,
   buildMailbox,
@@ -27,6 +30,6 @@ export { default as buildCommand } from './devices/command/command.js';
 export { buildPlugin } from './devices/plugin/plugin.js';
 
 // eslint-disable-next-line import/export
-export * from './types-external.js';
+export * from './types-external-index.js';
 
 export * as shape from './typeGuards.js';

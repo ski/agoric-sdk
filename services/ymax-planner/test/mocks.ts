@@ -24,11 +24,16 @@ import type { EvmAddress } from '@agoric/fast-usdc/src/types.ts';
 import type { Powers as EnginePowers } from '../src/engine.ts';
 import { makeGasEstimator } from '../src/gas-estimation.ts';
 import type { HandlePendingTxOpts } from '../src/pending-tx-manager.ts';
-import { prepareAbortController } from '../src/support.ts';
+import { GAS_UNITS_PER_CLAIM, GAS_UNITS_PER_SWAP } from '../src/rewards.ts';
+import {
+  prepareAbortController,
+  type ReconnectingEvmProvider,
+} from '../src/support.ts';
 import type { YdsNotifier } from '../src/yds-notifier.ts';
 import type { Sdk as SpectrumBlockchainSdk } from '../src/graphql/api-spectrum-blockchain/__generated/sdk.ts';
 import { ERC20_BALANCE_ABI } from '../src/evm-utils.ts';
 import type { makeEvmRpc, EvmRpc } from '../src/evm-scanner.ts';
+import { makeNowISO } from '../src/utils.ts';
 
 const PENDING_TX_PATH_PREFIX = 'published.ymax1';
 
@@ -50,6 +55,8 @@ type GMPTxStatus =
   | 'executable'
   | 'executable_without_gas_paid'
   | 'insufficient_fee';
+
+const makeNonce = makeNowISO(Date.now);
 
 const makeAbortController = prepareAbortController({
   setTimeout,
@@ -102,12 +109,27 @@ export const createMockEnginePowers = (): EnginePowers => ({
   evmTokenAddresses: {},
   network: TEST_NETWORK,
   signingSmartWalletKit: {} as any,
+  makeNonce: () => 'mock-nonce',
   walletStore: {} as any,
   getWalletInvocationUpdate: async () => undefined,
   now: () => NaN,
+  nowISO: () => '1970-01-01T00:00:00.000Z',
+  setTimeout: globalThis.setTimeout,
   gasEstimator: {} as any,
   usdcTokensByChain: {},
   chainNameToChainIdMap: CaipChainIds.testnet,
+  autoClaimConfig: {
+    maxGasCostSpike: [[1.5, 'P30D', 'p50']],
+    maxSlippageBps: 200,
+    minRewardPerGas: 2,
+  },
+  autoRebalance: {
+    driftBps: 100n,
+    driftMinMoveUusdc: 25_000_000n,
+    cashMinMoveUusdc: 25_000_000n,
+  },
+  GAS_UNITS_PER_CLAIM,
+  GAS_UNITS_PER_SWAP,
 });
 
 const mockFetchForGasEstimate = async (_, options?: any) => {
@@ -335,27 +357,6 @@ export const createMockProvider = (
 
       throw Error(`Unrecognized function selector in mock call: ${selector}`);
     },
-    async waitForTransaction(
-      this: any,
-      txHash: string,
-      confirmations?: number,
-      _timeout?: number,
-    ) {
-      // Get receipt - use getTransactionReceipt to respect test overrides
-      const receipt = await this.getTransactionReceipt(txHash);
-
-      if (!receipt) return null;
-
-      // Simulate waiting for confirmations by advancing blocks
-      if (confirmations && confirmations > 1) {
-        for (let i = 1; i < confirmations; i++) {
-          await new Promise(resolve => setTimeout(resolve, 1));
-          currentBlock += 1;
-        }
-      }
-
-      return receipt;
-    },
   };
 
   return mockProvider as unknown as WebSocketProvider;
@@ -383,11 +384,19 @@ export const createMockProviderSets = ({
     'eip155:11155111',
     'eip155:43113',
   ];
-  const evmProviders = {} as Record<CaipChainId, WebSocketProvider>;
+  const evmProviders = {} as Record<CaipChainId, ReconnectingEvmProvider>;
   const retryProviders = {} as Record<CaipChainId, EvmRpc>;
   for (const chainId of chainIds) {
     const provider = createMockProvider(latestBlock, events, balances);
-    evmProviders[chainId] = provider;
+    // Augment the mock provider in place with a no-op reconnecting surface
+    // (the mock socket never dies in tests), so it satisfies both
+    // ReconnectingEvmProvider and the raw-provider shape some tests poke at.
+    const reconnecting = Object.assign(provider, {
+      getProvider: () => provider,
+      reportUnhealthy: () => {},
+      close: () => {},
+    });
+    evmProviders[chainId] = reconnecting as unknown as ReconnectingEvmProvider;
     // Mock providers already satisfy the EvmRpc shape.
     retryProviders[chainId] = provider as unknown as ReturnType<
       typeof makeEvmRpc
@@ -404,7 +413,7 @@ export const mockEvmCtx = {
   retryProviders: defaultMockProviders.retryProviders,
   kvStore: makeKVStoreFromMap(new Map()),
   setTimeout: globalThis.setTimeout,
-  now: Date.now,
+  now: () => NaN,
   makeAbortController,
   axelarApiUrl: mockAxelarApiAddress,
   ydsNotifier: {
@@ -477,64 +486,6 @@ export const createMockSigningSmartWalletKit = (): SigningSmartWalletKit => {
   } as any;
 };
 
-type BalanceResponse = { amount: string; denom: string };
-type Account = {
-  '@type': string;
-  address: string;
-  account_number: string;
-  sequence: string;
-};
-type CosmosRestClientConfig = {
-  balanceResponses?: BalanceResponse[];
-  initialAccount?: Account;
-};
-const DEFAULT_BALANCE_RESPONSES: BalanceResponse[] = [
-  { amount: '1000000', denom: 'uusdc' },
-];
-const DEFAULT_ACCOUNT: Account = {
-  '@type': '/cosmos.auth.v1beta1.BaseAccount',
-  address: 'agoric1test',
-  account_number: '377',
-  sequence: '100',
-};
-export const createMockCosmosRestClient = (
-  config: CosmosRestClientConfig = {},
-) => {
-  let callCount = 0;
-  const balanceResponses = config.balanceResponses ?? DEFAULT_BALANCE_RESPONSES;
-  const initialAccount = config.initialAccount ?? DEFAULT_ACCOUNT;
-  const mockAccount = initialAccount;
-
-  return {
-    getAccountBalance: async (_chainKey, _address, denom) => {
-      const response =
-        balanceResponses[callCount] ||
-        balanceResponses[balanceResponses.length - 1];
-      callCount += 1;
-      return {
-        denom,
-        amount: response.amount,
-      };
-    },
-    async getAccountSequence(_chainKey: string, _address: string) {
-      callCount++;
-      return { account: mockAccount };
-    },
-
-    getCallCount() {
-      return callCount;
-    },
-
-    updateSequence(amount: string) {
-      mockAccount.sequence = amount;
-    },
-
-    getNetworkSequence() {
-      return Number(mockAccount.sequence);
-    },
-  } as any;
-};
-
 export const createMockPendingTxOpts = (
   latestBlock = 1000,
   events?: Pick<Log, 'blockNumber' | 'data' | 'topics' | 'transactionHash'>[],
@@ -548,9 +499,10 @@ export const createMockPendingTxOpts = (
     retryProviders,
     fetch: async () => ({ ok: true, json: async () => ({}) }) as Response,
     setTimeout: globalThis.setTimeout,
-    now: Date.now,
+    now: () => NaN,
     marshaller: boardSlottingMarshaller(),
     signingSmartWalletKit: createMockSigningSmartWalletKit(),
+    makeNonce,
     ydsNotifier: {
       notifySettlement: async () => true,
     } as unknown as YdsNotifier,
@@ -566,6 +518,8 @@ export const createMockPendingTxOpts = (
     makeAbortController,
     axelarApiUrl: mockAxelarApiAddress,
     pendingTxAbortControllers: new Map(),
+    pendingTxSettlementPromises: new Map(),
+    runLookbackScan: (_endpoint, task) => task(),
   };
 };
 

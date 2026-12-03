@@ -48,7 +48,6 @@ import {
 import {
   onAgoricTransfer,
   executePlan as rawExecutePlan,
-  rebalance as rawRebalance,
   type OnTransferContext,
   type PortfolioInstanceContext,
 } from '../src/portfolio.flows.ts';
@@ -61,7 +60,12 @@ import {
 } from '../src/resolver/types.ts';
 import { makeOfferArgsShapes } from '../src/type-guards-steps.ts';
 import { makeProposalShapes, type ProposalType } from '../src/type-guards.ts';
-import { axelarIdsMock, contractsMock, gmpAddresses } from './mocks.ts';
+import {
+  axelarIdsMock,
+  chainMetadataMock,
+  contractsMock,
+  gmpAddresses,
+} from './mocks.ts';
 import { axelarCCTPConfig, makeIncomingVTransferEvent } from './supports.ts';
 
 const theExit = harden(() => {});
@@ -527,6 +531,7 @@ export const mocks = (
   const ctx1: PortfolioInstanceContext = {
     axelarIds: axelarIdsMock,
     contracts: contractsMock,
+    chainMetadata: chainMetadataMock,
     walletBytecode: '0x1234',
     gmpAddresses,
     usdc: { brand: USDC, denom },
@@ -538,17 +543,6 @@ export const mocks = (
     transferChannels,
     eip155ChainIdToAxelarChain,
   };
-
-  const rebalanceHost = (seat, offerArgs, kit) =>
-    rawRebalance(
-      orch,
-      ctx1,
-      seat,
-      offerArgs,
-      kit,
-      undefined,
-      DEFAULT_FLOW_CONFIG,
-    );
 
   const executePlanHost = (
     seat,
@@ -571,13 +565,15 @@ export const mocks = (
       options,
     );
 
+  const { zcfSeat: inertSeat } = mockZCF.makeEmptySeatKit();
+  inertSeat.exit();
   const makePortfolioKit = preparePortfolioKit(zone, {
     zcf: mockZCF,
+    inertSeat,
     axelarIds: axelarIdsMock,
     gmpAddresses,
     vowTools,
     transferChannels,
-    rebalance: rebalanceHost as any,
     executePlan: executePlanHost as any,
     onAgoricTransfer: onAgoricTransferHost as any,
     proposalShapes: makeProposalShapes(USDC, BLD),
@@ -702,6 +698,7 @@ export const mocks = (
     tapPK,
     ctx: { ...ctx1, makePortfolioKit: makePortfolioKitGuest },
     offer: { log: buf, seat, factoryPK, kinks },
+    inertSeat,
     storage: {
       ...storage,
       getDeserialized,

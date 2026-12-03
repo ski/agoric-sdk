@@ -50,6 +50,7 @@ export default [
       'packages/orchestration/src/stubs/',
       '**/*.html',
       '**/ava*.config.js',
+      '**/ava*.config.mjs',
       '**/.ava*.config.js',
       '**/tsup.config.ts',
       '**/vendor/**',
@@ -344,10 +345,10 @@ export default [
     .map(config => ({
       ...config,
       files: [
-        '**/exported.*',
-        '**/types-index.*',
-        '**/types-ambient.*',
-        '**/types.*',
+        '**/exported.{js,cjs,mjs,ts,mts}',
+        '**/types-index.{js,cjs,mjs,ts,mts}',
+        '**/types-ambient.{js,cjs,mjs,ts,mts}',
+        '**/types.{js,cjs,mjs,ts,mts}',
       ],
     })),
   {

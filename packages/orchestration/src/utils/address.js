@@ -2,6 +2,7 @@ import { encodeRemoteIbcAddress } from '@agoric/network/ibc/utils.js';
 import { fromBech32, fromHex } from '@cosmjs/encoding';
 import { Fail, q } from '@endo/errors';
 import bs58 from 'bs58';
+import { isEvmAddressShape, sameEvmAddress } from './evm-address.js';
 
 /**
  * @import {IBCConnectionID, RemoteIbcAddress} from '@agoric/network/ibc';
@@ -117,15 +118,9 @@ export const getBech32Prefix = address => {
   return address.slice(0, split);
 };
 
-/**
- * Compare two EVM addresses for equality, case-insensitive.
- *
- * @param {EvmAddress} a
- * @param {EvmAddress | undefined} b
- * @returns {boolean}
- */
-export const sameEvmAddress = (a, b) => a.toLowerCase() === b?.toLowerCase();
+export { sameEvmAddress, isEvmAddressShape };
 harden(sameEvmAddress);
+harden(isEvmAddressShape);
 
 /**
  * Coerce an AccountIdArg into a plain AccountId. The latter is now preferred so
@@ -230,11 +225,11 @@ harden(isBech32Address);
  * @param {string} address - The value to check
  * @returns {asserts address is Bech32Address} - TypeScript assertion
  */
-export const assertBech32Address = address => {
+export function assertBech32Address(address) {
   if (!isBech32Address(address)) {
     Fail`Expected a valid Bech32 address, got ${q(address)}`;
   }
-};
+}
 harden(assertBech32Address);
 
 /**

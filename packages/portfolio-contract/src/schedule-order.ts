@@ -2,6 +2,7 @@
  * @file schedule async tasks based on partial order
  * @see {runJob}
  */
+import { partialMap } from '@agoric/internal/src/js-utils.js';
 
 /** zero based index */
 type Ix = number;
@@ -13,13 +14,18 @@ export type Job = {
 
 const range = (n: number) => Array.from(Array(n).keys());
 
+/** Return dependencies that require each task to follow its predecessor. */
+export const fullOrder = (length: number): Job['order'] =>
+  range(Math.max(0, length - 1)).map(lo => [lo + 1, [lo]]);
+
 const ok = {
   status: 'fulfilled',
   value: undefined,
 } as PromiseSettledResult<void>;
 harden(ok);
 
-const cycleCheck = (
+/** Normalize and validate the dependency graph used by execution. */
+export const makeDependencies = (
   qty: number,
   orderArray: Array<[Ix, Ix[]]>,
 ): Map<Ix, Set<Ix>> => {
@@ -35,9 +41,10 @@ const cycleCheck = (
 
   /** keys with empty dependencies are omitted */
   const order: Map<Ix, Set<Ix>> = new Map(
-    orderArray.flatMap(([ix, deps]) =>
-      deps.length > 0 ? [[checkNode(ix), new Set(deps.map(checkNode))]] : [],
-    ),
+    partialMap(orderArray, ([ix, deps]) => {
+      const checkedIx = checkNode(ix);
+      return deps.length > 0 && [checkedIx, new Set(deps.map(checkNode))];
+    }),
   );
 
   const hasCycle = (node: Ix): boolean => {
@@ -75,10 +82,50 @@ const cycleCheck = (
 };
 
 /**
+ * Track which tasks are ready as their declared dependencies complete.
+ *
+ * `ready()` claims every currently ready task. `complete()` satisfies a
+ * claimed task for its dependents, while `cancel()` removes it without
+ * satisfying them. `dependents()` finds tasks that directly require a given
+ * task, and `pending()` reports whether unclaimed tasks remain.
+ *
+ * @throws {Error} if a task index is invalid or the dependencies contain a cycle
+ */
+export const makeSchedule = (job: Job) => {
+  const dependencies = makeDependencies(job.taskQty, job.order);
+  const todo = new Set(range(job.taskQty));
+
+  return harden({
+    ready: (): number[] => {
+      const ready = [...todo].filter(ix => !dependencies.has(ix));
+      for (const ix of ready) todo.delete(ix);
+      return harden(ready);
+    },
+    complete: (completed: number): void => {
+      for (const [ix, deps] of dependencies.entries()) {
+        deps.delete(completed);
+        if (deps.size === 0) dependencies.delete(ix);
+      }
+    },
+    cancel: (ix: number): void => {
+      todo.delete(ix);
+    },
+    dependents: (dependency: number): number[] =>
+      harden(
+        [...dependencies.entries()]
+          .filter(([_ix, deps]) => deps.has(dependency))
+          .map(([ix]) => ix),
+      ),
+    pending: (): boolean => todo.size > 0,
+  });
+};
+harden(makeSchedule);
+
+/**
  * call runTask(ix, ...) for each 0 <= ix < job.taskQty,
  * only when dependent tasks are finished.
  *
- * @throws before any calls to runTask() in case of cycles
+ * @throws {Error} before any calls to runTask() in case of cycles
  */
 export const runJob = async (
   job: Job,
@@ -92,34 +139,29 @@ export const runJob = async (
   const running = new Map<Ix, Promise<Ix>>();
 
   const { taskQty } = job;
-  const order = cycleCheck(taskQty, job.order);
-  const ready = (ix: Ix) => !order.has(ix);
-
+  const schedule = makeSchedule(job);
   const taskIxs = range(taskQty);
-  const todo = new Set(taskIxs);
   const results = taskIxs.map(_ => ok);
 
   const failTaskAndAncestors = (ix: Ix, reason: unknown) => {
     if (results[ix]?.status === 'rejected') return;
     trace('fail', ix, reason);
-    todo.delete(ix);
+    schedule.cancel(ix);
     results[ix] = { status: 'rejected', reason };
 
     const cascade = makeError(ix, reason);
-    for (const [candidate, deps] of order.entries()) {
-      if (deps.has(ix)) {
-        failTaskAndAncestors(candidate, cascade);
-      }
+    for (const candidate of schedule.dependents(ix)) {
+      failTaskAndAncestors(candidate, cascade);
     }
   };
 
   await null;
 
-  while (todo.size > 0 || running.size > 0) {
-    const runnable = [...todo].filter(v => ready(v) && !running.has(v));
+  while (schedule.pending() || running.size > 0) {
+    const runnable = schedule.ready();
     // trace('runnable', ...runnable);
     if (!runnable.length && !running.size) {
-      trace('loop! todo', ...todo, 'running', ...running.keys());
+      trace('loop! pending schedule has no ready tasks');
       throw Error('Job dependency loop prevents completion.');
     }
     for (const ix of runnable) {
@@ -141,7 +183,6 @@ export const runJob = async (
           return ix;
         });
       running.set(ix, done);
-      todo.delete(ix);
       trace('started', ix, 'running', ...running.keys());
     }
 
@@ -151,11 +192,8 @@ export const runJob = async (
     // already has a .catch() handler (attached above).
     const winnerIx = await Promise.any(running.values());
     running.delete(winnerIx);
-    for (const [ix, deps] of order.entries()) {
-      deps.delete(winnerIx);
-      if (deps.size === 0) {
-        order.delete(ix);
-      }
+    if (results[winnerIx]?.status === 'fulfilled') {
+      schedule.complete(winnerIx);
     }
   }
 

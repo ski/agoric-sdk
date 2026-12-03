@@ -12,7 +12,7 @@
  */
 import { AmountMath, type NatAmount } from '@agoric/ertp';
 import type { VstorageKit } from '@agoric/client-utils';
-import type { ChainInfo } from '@agoric/orchestration';
+import type { Bech32Address, ChainInfo } from '@agoric/orchestration';
 import { ROOT_STORAGE_PATH } from '@agoric/orchestration/tools/contract-tests.js';
 import {
   getPermitWitnessTransferFromData,
@@ -35,17 +35,24 @@ import {
 } from '@aglocal/portfolio-contract/src/type-guards.js';
 import type { WalletTool } from '@aglocal/portfolio-contract/tools/wallet-offer-tools.js';
 import type {
+  PortfolioAutoFeatures,
+  PortfolioOpenResult,
   PortfolioPublicInvitationMaker,
   PortfolioContinuingInvitationMaker,
   AxelarChain,
+  UserFacingPortfolioPermissions,
 } from '@agoric/portfolio-api';
+import {
+  PortfolioAutoFeaturesEIP712Shape,
+  portfolioPermissionsToEIP712,
+} from '@agoric/portfolio-api/src/portfolio-permissions.js';
 import {
   getYmaxStandaloneOperationData,
   getYmaxWitness,
 } from '@agoric/portfolio-api/src/evm-wallet/eip712-messages.js';
 import type { TargetAllocation } from '@agoric/portfolio-api/src/evm-wallet/eip712-messages.js';
 import type { TimerService } from '@agoric/time';
-import type { ERemote } from '@agoric/internal';
+import { mustMatch, type ERemote } from '@agoric/internal';
 import { E } from '@endo/far';
 import type { TypedDataDefinition } from 'viem';
 import type { PrivateKeyAccount } from 'viem/accounts';
@@ -140,17 +147,20 @@ export const makeTrader = (
       };
       const proposal = { give: { Access, ...give } };
       openId = `openP-${(nonce += 1)}`;
-      const doneP = wallet.executePublicOffer({
-        id: openId,
-        invitationSpec,
-        proposal,
-        offerArgs,
-      });
-      return doneP.then(({ result, payouts }) => {
+      // Learn the portfolio as soon as the offer result arrives, before any
+      // flow the offer started (which a planner may need to resolve) is done.
+      const notePortfolio = result => {
         const { portfolio: topic } = result.publicSubscribers;
         if (topic.description === 'Portfolio') {
           portfolioPath = topic.storagePath!;
         }
+      };
+      const doneP = wallet.executePublicOffer(
+        { id: openId, invitationSpec, proposal, offerArgs },
+        { onResult: notePortfolio },
+      );
+      return doneP.then(({ result, payouts }) => {
+        notePortfolio(result);
         return { result, payouts };
       });
     },
@@ -237,6 +247,33 @@ export const makeTrader = (
         want: {},
       };
       return wallet.executeContinuingOffer({ id, invitationSpec, proposal });
+    },
+    /**
+     * Designate an EVM account as the portfolio's new owner. Settles once
+     * that account accepts (see {@link makeEvmTrader}), or when the transfer
+     * is superseded or expires.
+     */
+    async transferOwnershipToEVM(
+      _t: ExecutionContext,
+      offerArgs: OfferArgsFor['transferOwnershipToEVM'],
+    ) {
+      if (!openId) throw Error('not open');
+      const invitationMakerName: PortfolioContinuingInvitationMaker =
+        'TransferOwnershipToEVM';
+      const id = `TransferOwnershipToEVM-${(nonce += 1)}`;
+      const invitationSpec: InvitationSpec = {
+        source: 'continuing' as const,
+        invitationMakerName,
+        previousOffer: openId,
+      };
+
+      const proposal: ProposalType['transferOwnershipToEVM'] = {};
+      return wallet.executeContinuingOffer({
+        id,
+        invitationSpec,
+        proposal,
+        offerArgs,
+      });
     },
     getPortfolioId: () => portfolioIdOfPath(stripRoot(self.getPortfolioPath())),
     getPortfolioPath: () => portfolioPath || assert.fail('no portfolio'),
@@ -332,7 +369,11 @@ export const makeEvmTrader = ({
       StatusFor['evmWallet']
     >;
 
-  const getMessageResult = async (
+  /**
+   * Read the most-recent message status without asserting success — for tests
+   * that want to inspect failure modes.
+   */
+  const getMessageStatus = async (
     expectedNonce: bigint,
     expectedDeadline: bigint,
   ) => {
@@ -345,6 +386,14 @@ export const makeEvmTrader = ({
       assert.fail(
         `deadline mismatch: ${status.deadline} vs ${expectedDeadline}`,
       );
+    return status;
+  };
+
+  const getMessageResult = async (
+    expectedNonce: bigint,
+    expectedDeadline: bigint,
+  ) => {
+    const status = await getMessageStatus(expectedNonce, expectedDeadline);
     if (status.status === 'error') {
       assert.fail(`message failed: ${status.error}`);
     } else if (status.status !== 'ok') {
@@ -387,12 +436,41 @@ export const makeEvmTrader = ({
         verifyingContract ?? contractRepresentative;
       assert(standaloneVerifyingContract, 'missing verifying contract');
       return harden({
+        /**
+         * Open a portfolio, optionally in the same signed (permit2-wrapped)
+         * message enabling auto-features and/or granting control to an
+         * automation agent — the combined form of plain open, open +
+         * {@link makeTrader.grant}, and open + auto-features-enable,
+         * matching the contract's `OpenPortfolio` operation with its
+         * optional `features`/`grantee` fields. Like `grant`, a requested
+         * `grantee` permission bag is validated against the current wire
+         * shape before signing.
+         */
         async openPortfolio(
           allocations: TargetAllocation[],
           depositAmount: bigint,
+          {
+            features,
+            grantee,
+          }: {
+            features?: Required<PortfolioAutoFeatures>;
+            grantee?: {
+              address: Bech32Address;
+              permissions: UserFacingPortfolioPermissions;
+            };
+          } = {},
         ) {
           assert(contractRepresentative, 'missing contract representative');
-          const witness = getYmaxWitness('OpenPortfolio', { allocations });
+          const witness = getYmaxWitness('OpenPortfolio', {
+            allocations,
+            ...(features && { features }),
+            ...(grantee && {
+              grantee: {
+                address: grantee.address,
+                permissions: portfolioPermissionsToEIP712(grantee.permissions),
+              },
+            }),
+          });
           const deadline = await getDeadline();
           const permitMessage = getPermitWitnessTransferFromData(
             {
@@ -411,11 +489,16 @@ export const makeEvmTrader = ({
 
           const expectedNonce = nonce;
           await submitMessage(permitMessage);
-          const result = (await getMessageResult(
-            expectedNonce,
-            deadline,
-          )) as string;
-          const parsedId = Number(result.replace(/^portfolio/, ''));
+          const result = (await getMessageResult(expectedNonce, deadline)) as
+            | string
+            | PortfolioOpenResult;
+          // A plain open (no grantee/features) resolves to the bare
+          // `portfolio${number}` string; combining with a grantee and/or
+          // features resolves to a PortfolioOpenResult record instead.
+          const parsedId =
+            typeof result === 'string'
+              ? Number(result.replace(/^portfolio/, ''))
+              : result.portfolioId;
           Number.isInteger(parsedId) ||
             assert.fail('invalid portfolio id result');
           const storagePath = await updatePortfolioPath(parsedId);
@@ -464,6 +547,30 @@ export const makeEvmTrader = ({
           await submitMessage(message);
           return getMessageResult(expectedNonce, deadline) as Promise<string>;
         },
+        /**
+         * Accept ownership of a portfolio designated to this trader by its
+         * Agoric owner, and return the resulting message status.
+         */
+        async acceptOwnership(portfolioIdToAccept: number) {
+          const deadline = await getDeadline();
+          const message = getYmaxStandaloneOperationData(
+            {
+              portfolio: BigInt(portfolioIdToAccept),
+              nonce: (nonce += 1n),
+              deadline,
+            },
+            'AcceptOwnership',
+            chainId,
+            standaloneVerifyingContract,
+          );
+          const expectedNonce = nonce;
+          await submitMessage(message);
+          const status = await getMessageStatus(expectedNonce, deadline);
+          if (status.status === 'ok') {
+            await updatePortfolioPath(portfolioIdToAccept);
+          }
+          return status;
+        },
         async rebalance() {
           const currentPortfolioId = self.getPortfolioId();
           const deadline = await getDeadline();
@@ -498,6 +605,101 @@ export const makeEvmTrader = ({
           const expectedNonce = nonce;
           await submitMessage(message);
           return getMessageResult(expectedNonce, deadline) as Promise<string>;
+        },
+        /**
+         * Submit a signed Grant op and return the resulting wallet status
+         * entry for this trader's portfolio.
+         *
+         * Although the caller-facing type is {@link PortfolioPermissions},
+         * the current standalone EIP-712 `Grant` payload uses
+         * {@link PortfolioPermissionsEIP712Shape}. This helper validates that
+         * the requested permission bag fits the current wire shape before
+         * signing, so unsupported permissions fail client-side.
+         */
+        async grant(
+          granteeAddress: Bech32Address,
+          permissions: UserFacingPortfolioPermissions,
+        ) {
+          const deadline = await getDeadline();
+          const wirePermissions = portfolioPermissionsToEIP712(permissions);
+          const message = getYmaxStandaloneOperationData(
+            {
+              accountHolder: granteeAddress,
+              permissions: wirePermissions,
+              portfolio: BigInt(self.getPortfolioId()),
+              nonce: (nonce += 1n),
+              deadline,
+            },
+            'Grant',
+            chainId,
+            standaloneVerifyingContract,
+          );
+          const expectedNonce = nonce;
+          await submitMessage(message);
+          return getMessageStatus(expectedNonce, deadline);
+        },
+        async changePermissions(
+          agentId: number,
+          permissions: UserFacingPortfolioPermissions,
+        ) {
+          const deadline = await getDeadline();
+          const message = getYmaxStandaloneOperationData(
+            {
+              agentId: BigInt(agentId),
+              permissions: portfolioPermissionsToEIP712(permissions),
+              portfolio: BigInt(self.getPortfolioId()),
+              nonce: (nonce += 1n),
+              deadline,
+            },
+            'ChangePermissions',
+            chainId,
+            standaloneVerifyingContract,
+          );
+          const expectedNonce = nonce;
+          await submitMessage(message);
+          return getMessageStatus(expectedNonce, deadline);
+        },
+        async revoke(agentId: number) {
+          const deadline = await getDeadline();
+          const message = getYmaxStandaloneOperationData(
+            {
+              agentId: BigInt(agentId),
+              portfolio: BigInt(self.getPortfolioId()),
+              nonce: (nonce += 1n),
+              deadline,
+            },
+            'Revoke',
+            chainId,
+            standaloneVerifyingContract,
+          );
+          const expectedNonce = nonce;
+          await submitMessage(message);
+          return getMessageStatus(expectedNonce, deadline);
+        },
+        /**
+         * Submit a signed SetAutoFeatures op and return the resulting wallet
+         * status entry for this trader's portfolio.
+         */
+        async setAutoFeatures(features: PortfolioAutoFeatures) {
+          const deadline = await getDeadline();
+          const hardenedFeatures = harden({ ...features });
+          mustMatch(hardenedFeatures, PortfolioAutoFeaturesEIP712Shape);
+          const message = harden(
+            getYmaxStandaloneOperationData(
+              {
+                features: hardenedFeatures,
+                portfolio: BigInt(self.getPortfolioId()),
+                nonce: (nonce += 1n),
+                deadline,
+              },
+              'SetAutoFeatures',
+              chainId,
+              standaloneVerifyingContract,
+            ),
+          );
+          const expectedNonce = nonce;
+          await submitMessage(message);
+          return getMessageStatus(expectedNonce, deadline);
         },
       });
     },

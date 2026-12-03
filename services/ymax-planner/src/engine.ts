@@ -5,6 +5,7 @@ import type { InspectOptions } from 'node:util';
 import { inspect } from 'node:util';
 
 import type { Coin } from '@cosmjs/stargate';
+import type { KyInstance } from 'ky';
 
 import { Fail, annotateError, q } from '@endo/errors';
 import { Nat } from '@endo/nat';
@@ -12,7 +13,7 @@ import { reflectWalletStore, getInvocationUpdate } from '@agoric/client-utils';
 import type { SigningSmartWalletKit } from '@agoric/client-utils';
 import type { RetryOptionsAndPowers } from '@agoric/client-utils/src/sync-tools.js';
 import { AmountMath } from '@agoric/ertp';
-import type { Brand } from '@agoric/ertp';
+import type { Brand, NatAmount } from '@agoric/ertp';
 import type { Bech32Address, CaipChainId } from '@agoric/orchestration';
 import type { AssetInfo } from '@agoric/vats/src/vat-bank.js';
 
@@ -37,12 +38,18 @@ import {
   portfolioIdFromKey,
   PortfolioStatusShapeExt,
 } from '@aglocal/portfolio-contract/src/type-guards.ts';
-import type { NetworkSpec } from '@aglocal/portfolio-contract/tools/network/network-spec.js';
+import type { AssetPlaceRef } from '@aglocal/portfolio-contract/src/type-guards-steps.js';
 import { NoSolutionError } from '@aglocal/portfolio-contract/tools/plan-solve.ts';
 import type { GasEstimator } from '@aglocal/portfolio-contract/tools/plan-solve.ts';
+import type { NetworkSpec } from '@agoric/portfolio-api/src/network/network-spec.js';
+import {
+  computeTargetBalances,
+  TargetBalanceError,
+} from '@agoric/portfolio-api/src/target-balances.js';
 import {
   mustMatch,
   naturalCompare,
+  partialMap,
   provideLazyMap,
   stripPrefix,
   tryNow,
@@ -53,21 +60,42 @@ import { makeWorkPool } from '@agoric/internal/src/work-pool.js';
 import type {
   FlowKey,
   FundsFlowPlan,
+  PlanObservations,
   PortfolioKey,
   SupportedChain,
 } from '@agoric/portfolio-api';
+import type { AnyIterable } from '@agoric/internal/src/types.js';
 
 import type { EvmAddress } from '@agoric/fast-usdc';
-import type { WebSocketProvider } from 'ethers';
+import { makeKeyedConcurrencyLimiter } from './concurrency-limiter.ts';
+import {
+  pickAutoClaimSources,
+  checkAutoRebalance,
+  maybeAutoClaim,
+  maybeAutoRebalance,
+  type AutoClaimConfig,
+  type AutoRebalanceConfig,
+  type AutoPowers,
+} from './auto.ts';
 import type { CosmosRPCClient, SubscriptionResponse } from './cosmos-rpc.ts';
+import type { ChainGasState } from './gas-estimation.ts';
 import type { Sdk as SpectrumBlockchainSdk } from './graphql/api-spectrum-blockchain/__generated/sdk.ts';
-import { logger, runWithFlowTrace } from './logger.ts';
+import type {
+  InstrumentBlocks,
+  InstrumentLiquidity,
+  InstrumentSnapshot,
+} from './instrument-status.ts';
+import { WITHDRAWAL_LIQUIDITY_LIMIT_BPS } from './instrument-status.ts';
 import type {
   EvmChain,
   EvmContext,
   HandlePendingTxOpts,
 } from './pending-tx-manager.ts';
-import { handlePendingTx } from './pending-tx-manager.ts';
+import {
+  handlePendingTx,
+  LOOKBACK_RPC_CONCURRENCY,
+} from './pending-tx-manager.ts';
+import rateLimitedSource from './rate-limited-source.ts';
 import type { BalanceQueryPowers } from './plan-deposit.ts';
 import {
   getNonDustBalances,
@@ -75,7 +103,16 @@ import {
   planRebalanceToAllocations,
   planWithdrawFromAllocations,
 } from './plan-deposit.ts';
-import { UserInputError } from './support.ts';
+import {
+  deleteDerivedOutcome,
+  getIgnoredTx,
+  getResolvedTx,
+  setIgnoredTx,
+  setResolvedTx,
+} from './kv-store.ts';
+import { UserInputError, type ReconnectingEvmProvider } from './support.ts';
+import { getOwn, makeExpiringMap, normalizeIsoTimestamp } from './utils.ts';
+import type { IsoTimestamp } from './utils.ts';
 import {
   encodedKeyToPath,
   pathToEncodedKey,
@@ -88,8 +125,12 @@ import {
   vstoragePathIsParentOf,
 } from './vstorage-utils.ts';
 import type { ReadStorageMetaOptions } from './vstorage-utils.ts';
-
-const { values } = Object;
+import { normalizeYdsPortfolioBalances } from './yds-portfolio-balances.ts';
+import type {
+  RewardTokenRate,
+  YdsPortfolioSummary,
+  YdsTokenBalance,
+} from './yds-portfolio-balances.ts';
 
 const compareBigints = (a: bigint, b: bigint) => (a > b ? 1 : a < b ? -1 : 0);
 
@@ -119,12 +160,24 @@ export type VstorageEventDetail = {
 };
 
 type PendingTxRecord = { blockHeight: bigint; tx: PendingTx };
+type PendingTxSource = 'event' | 'startup';
 
 const RESOLVER_SUPPORTED_TRANSACTIONS: TxType[] = [
   TxType.CCTP_TO_EVM,
   TxType.GMP,
   TxType.ROUTED_GMP,
   TxType.MAKE_ACCOUNT,
+];
+
+/**
+ * Tx types that are settled by the contract itself, not the planner. Entries
+ * of these types are safe to permanently cache as "ignored" so subsequent
+ * startups skip the vstorage read.
+ */
+const RESOLVER_IGNORED_PENDINGTX_TYPES: TxType[] = [
+  TxType.IBC_FROM_AGORIC,
+  TxType.IBC_FROM_REMOTE,
+  TxType.CCTP_TO_AGORIC,
 ];
 
 const makeVstoragePathPrefixes = (contractInstance: string) => ({
@@ -171,68 +224,143 @@ export const makeVstorageEvent = (
 };
 
 export type Powers = {
-  evmCtx: Omit<EvmContext, 'signingSmartWalletKit' | 'fetch'>;
+  console?: Pick<Console, 'debug' | 'info' | 'log' | 'warn' | 'error'>;
+  // TODO(AGO-512): Derive EvmContext from Powers rather than embedding it.
+  evmCtx: Omit<
+    EvmContext,
+    'signingSmartWalletKit' | 'makeNonce' | 'fetch' | 'runLookbackScan'
+  >;
   rpc: CosmosRPCClient;
+  setTimeout: typeof globalThis.setTimeout;
   spectrumBlockchain: SpectrumBlockchainSdk;
   spectrumChainIds: Partial<Record<SupportedChain, string>>;
   evmTokenAddresses: Partial<Record<InstrumentId, EvmAddress>>;
   network: NetworkSpec;
+  getExchangeRates?: () => Promise<RewardTokenRate[] | undefined>;
+  getGasCosts?: () => Promise<ChainGasState[] | undefined>;
+  getInstrumentSnapshot?: () => Promise<InstrumentSnapshot | undefined>;
+  getPortfolioSummaries?: (
+    portfolioKeys: PortfolioKey[],
+  ) => Promise<YdsPortfolioSummary[] | undefined>;
   signingSmartWalletKit: SigningSmartWalletKit;
+  /** Used to generate unique suffixes in agoric Smart Wallet OfferSpec ids. */
+  makeNonce: () => string;
   walletStore: ReturnType<typeof reflectWalletStore>;
   getWalletInvocationUpdate: (
     messageId: string | number,
     retryOpts?: RetryOptionsAndPowers,
   ) => ReturnType<typeof getInvocationUpdate>;
-  now: typeof Date.now;
+  /** Prefer monotonicity (e.g., `performance.now` rather than `Date.now`). */
+  now: () => number;
+  nowISO: () => string;
+  merklClient?: KyInstance;
+  oneInchClient?: KyInstance;
   gasEstimator: GasEstimator;
   usdcTokensByChain: Partial<Record<SupportedChain, string>>;
   chainNameToChainIdMap: Partial<Record<EvmChain, CaipChainId>>;
+  postYdsTransaction?: (txHash: string) => Promise<void>;
+  autoClaimConfig: AutoClaimConfig;
+  autoClaimUusdcThresholds?: Record<PortfolioKey, bigint>;
+  autoRebalance: AutoRebalanceConfig;
+  GAS_UNITS_PER_CLAIM: Record<string, bigint>;
+  GAS_UNITS_PER_SWAP: bigint;
 };
 
 export type ProcessPortfolioPowers = Pick<
   Powers,
   | 'network'
+  | 'now'
+  | 'nowISO'
   | 'spectrumBlockchain'
   | 'spectrumChainIds'
   | 'evmTokenAddresses'
   | 'signingSmartWalletKit'
   | 'walletStore'
+  | 'makeNonce'
   | 'getWalletInvocationUpdate'
   | 'gasEstimator'
   | 'usdcTokensByChain'
   | 'chainNameToChainIdMap'
+  | 'merklClient'
+  | 'oneInchClient'
+  | 'postYdsTransaction'
+  | 'autoClaimConfig'
+  | 'autoClaimUusdcThresholds'
+  | 'autoRebalance'
+  | 'GAS_UNITS_PER_CLAIM'
+  | 'GAS_UNITS_PER_SWAP'
 > & {
+  console: Required<Powers>['console'];
   isDryRun?: boolean;
   depositBrand: Brand<'nat'>;
   feeBrand: Brand<'nat'>;
-  portfolioKeyForDepositAddr: Map<Bech32Address, string>;
+  exchangeRates?: RewardTokenRate[];
+  gasCosts?: ChainGasState[];
+  instrumentBlocks?: InstrumentBlocks;
+  instrumentLiquidity?: InstrumentLiquidity;
+  instrumentTvls: PlanObservations['instrumentTvls'];
   vstoragePathPrefixes: {
     portfoliosPathPrefix: string;
   };
-  evmProviders: Record<CaipChainId, WebSocketProvider>;
+  evmProviders: Record<CaipChainId, ReconnectingEvmProvider>;
+  MIN_AUTO_CLAIM_INTERVAL_MS?: number;
 };
 
+type UusdcBalances = Partial<Record<AssetPlaceRef, NatAmount>>;
 export type PortfoliosMemory = {
   deferrals: EventRecord[];
-  snapshots?: Map<string, { fingerprint: string; repeats: number }>;
+  // TODO: Combine snapshots and portfolioRecordForKey.
+  snapshots: Map<
+    PortfolioKey,
+    {
+      fingerprint: string;
+      repeats: number;
+      txHash?: null | string;
+      balancesTimestamp?: IsoTimestamp;
+    }
+  >;
+  portfolioRecordForKey: Map<
+    PortfolioKey,
+    { atBlockHeight: bigint; status: StatusFor['portfolio'] }
+  >;
+  balanceCache: Map<
+    PortfolioKey,
+    {
+      isoTimestamp: IsoTimestamp;
+      uusdcBalances: UusdcBalances;
+      tokenBalances: YdsTokenBalance[];
+    }
+  >;
+  autoClaimTimestamps: Map<PortfolioKey, number>;
+};
+
+export const makePortfoliosMemory = (options?: {
+  balanceCacheTtlMs?: number;
+  now?: () => number;
+}): PortfoliosMemory => {
+  const { balanceCacheTtlMs, now } = options || {};
+  return {
+    deferrals: [],
+    snapshots: new Map(),
+    portfolioRecordForKey: new Map(),
+    balanceCache:
+      balanceCacheTtlMs !== undefined
+        ? makeExpiringMap(balanceCacheTtlMs, { now } as any)
+        : new Map(),
+    autoClaimTimestamps: new Map(),
+  };
 };
 
 const fingerprintPortfolioState = (
   status: StatusFor['portfolio'],
-  activeFlowKeys: Set<string>,
   { marshaller }: { marshaller: SigningSmartWalletKit['marshaller'] },
 ): string => {
   // Ignore rebalanceCount, which can increment from one of our submissions even
   // if nothing actually changes.
   const { rebalanceCount: _rebalanceCount, ...statusFields } = status;
-  const sortedFlowKeys = [...activeFlowKeys].sort((a, b) =>
-    naturalCompare(a, b),
-  );
   // Rely on the determinism of @endo/marshal.
-  const fingerprint = marshaller.toCapData(
-    harden({ statusFields, activeFlowKeys: sortedFlowKeys }),
-  );
-  return fingerprint.body;
+  const fingerprint = marshaller.toCapData(harden(statusFields)).body;
+  return fingerprint;
 };
 
 export const processPortfolioEvents = async (
@@ -241,12 +369,21 @@ export const processPortfolioEvents = async (
   memory: PortfoliosMemory,
   {
     isDryRun,
+    console,
     depositBrand,
     feeBrand,
     gasEstimator,
     network,
+    now,
+    nowISO,
+    exchangeRates,
+    gasCosts,
+    instrumentBlocks,
+    instrumentLiquidity,
+    instrumentTvls,
     signingSmartWalletKit,
     walletStore,
+    makeNonce,
     getWalletInvocationUpdate,
     spectrumBlockchain,
     spectrumChainIds,
@@ -255,25 +392,27 @@ export const processPortfolioEvents = async (
     vstoragePathPrefixes,
     evmProviders,
     chainNameToChainIdMap,
-
-    portfolioKeyForDepositAddr,
+    merklClient,
+    oneInchClient,
+    postYdsTransaction,
+    autoClaimConfig,
+    autoClaimUusdcThresholds,
+    autoRebalance,
+    GAS_UNITS_PER_CLAIM,
+    GAS_UNITS_PER_SWAP,
+    // Default to at most one auto-claim per day.
+    MIN_AUTO_CLAIM_INTERVAL_MS = 24 * 86_400 * 1000,
   }: ProcessPortfolioPowers,
 ) => {
-  const { deferrals } = memory;
+  const {
+    deferrals,
+    portfolioRecordForKey,
+    balanceCache,
+    autoClaimTimestamps,
+  } = memory;
   const { query, marshaller } = signingSmartWalletKit;
   const { portfoliosPathPrefix } = vstoragePathPrefixes;
   const { vstorage } = query;
-  const setPortfolioKeyForDepositAddr = (addr: Bech32Address, key: string) => {
-    const oldKey = portfolioKeyForDepositAddr.get(addr);
-    if (!oldKey) {
-      console.warn(`Adding ${addr} portfolioKey ${key}`);
-    } else if (oldKey !== key) {
-      // This permanent loss of $addr->oldKey association should never happen.
-      const msg = `🚨 Overwriting ${addr} portfolioKey from ${oldKey} to ${key}`;
-      console.error(msg);
-    }
-    portfolioKeyForDepositAddr.set(addr, key);
-  };
   const balanceQueryPowers: BalanceQueryPowers = {
     spectrumBlockchain,
     spectrumChainIds,
@@ -282,38 +421,69 @@ export const processPortfolioEvents = async (
     evmProviders,
     chainNameToChainIdMap,
   };
+  const getFreshBalances = async (
+    portfolioKey: PortfolioKey,
+    portfolioStatus: StatusFor['portfolio'],
+  ) => {
+    const uusdcBalances = await getNonDustBalances(
+      portfolioStatus,
+      depositBrand,
+      balanceQueryPowers,
+    );
+    // TODO(AGO-625): Refresh reward token balances when appropriate.
+    // For now, just carry them forward.
+    balanceCache.set(portfolioKey, {
+      isoTimestamp: normalizeIsoTimestamp(nowISO()),
+      uusdcBalances,
+      tokenBalances: balanceCache.get(portfolioKey)?.tokenBalances || [],
+    });
+    return uusdcBalances;
+  };
   type ReadVstorageSimpleOpts = Pick<
     ReadStorageMetaOptions<'data'>,
     'minBlockHeight' | 'retries'
   >;
-  const isActiveFlow = async (
+  const getFlowStatus = async (
     portfolioKey: PortfolioKey,
     flowKey: FlowKey,
     opts?: ReadVstorageSimpleOpts,
-  ) => {
+  ): Promise<StatusFor['flow']['state'] | undefined> => {
     const path = `${portfoliosPathPrefix}.${portfolioKey}.flows.${flowKey}`;
-    const capdata = await readStreamCellValue(vstorage, path, opts);
+    const metaResponse = await readStorageMeta(vstorage, path, 'data', opts);
+    // If the flow's vstorage node does not exist or exists only as an empty
+    // non-terminal (e.g. for a child such as `agent`), then it has no status.
+    if (metaResponse.result.value === '') return undefined;
+    const streamCell = parseStreamCell(metaResponse.result.value, path);
+    const capdata = parseStreamCellValue(streamCell, -1, path);
     const flowStatus = marshaller.fromCapData(capdata);
     mustMatch(flowStatus, FlowStatusShape, path);
-    return flowStatus.state === 'run';
+    return flowStatus.state;
   };
   const startFlow = async (
     portfolioStatus: StatusFor['portfolio'],
     portfolioKey: PortfolioKey,
     flowKey: FlowKey,
     flowDetail: FlowDetail,
-  ) => {
+  ): Promise<string | undefined> => {
+    const logPrefix = `[${portfolioKey}.${flowKey}]`;
     const path = `${portfoliosPathPrefix}.${portfolioKey}`;
     const portfolioId = portfolioIdFromKey(portfolioKey);
     const flowId = flowIdFromKey(flowKey);
     const scope = [portfolioId, flowId] as const;
-    const { policyVersion, rebalanceCount, targetAllocation } = portfolioStatus;
+    const { policyVersion, rebalanceCount } = portfolioStatus;
+    const pendingTargetAllocation =
+      flowDetail.type === 'rebalance' &&
+      flowDetail.initiatingOperation?.type === 'setTargetAllocation' &&
+      flowDetail.initiatingOperation.status === 'pending'
+        ? flowDetail.initiatingOperation.targetAllocation
+        : undefined;
+    const targetAllocation =
+      pendingTargetAllocation ?? portfolioStatus.targetAllocation;
     const versions = [policyVersion, rebalanceCount] as const;
 
-    const currentBalances = await getNonDustBalances(
+    const currentBalances = await getFreshBalances(
+      portfolioKey,
       portfolioStatus,
-      depositBrand,
-      balanceQueryPowers,
     );
     const logContext = {
       path,
@@ -330,18 +500,26 @@ export const processPortfolioEvents = async (
         ? Args
         : never,
       extraDetails?: object,
-    ) => {
+    ): Promise<string> => {
       const txOpts = { sendOnly: true };
       const planReceiver = walletStore.get<PortfolioPlanner>('planner', txOpts);
       const { tx, id } = await planReceiver[methodName]!(...(args as any[]));
       // tx has been submitted, but we won't know its fate until a future block.
       if (!isDryRun) {
         void getWalletInvocationUpdate(id as any).catch(err => {
-          logger.warn(`⚠️ Failure for ${methodName}`, args, err);
+          console.warn(logPrefix, `⚠️ Failure for ${methodName}`, args, err);
         });
       }
       const details = inspectForStdout({ ...logContext, ...extraDetails });
-      logger.info(methodName, flowDetail, currentBalances, details, tx);
+      console.log(
+        logPrefix,
+        methodName,
+        flowDetail,
+        currentBalances,
+        details,
+        tx,
+      );
+      return tx.transactionHash;
     };
 
     const plannerContext = {
@@ -351,6 +529,8 @@ export const processPortfolioEvents = async (
       // "deposit" and "withdraw" and it's harmless otherwise.
       amount: flowDetail.amount,
       network,
+      instrumentBlocks,
+      instrumentLiquidity,
       brand: depositBrand,
       feeBrand,
       gasEstimator,
@@ -368,31 +548,55 @@ export const processPortfolioEvents = async (
         case 'rebalance':
           plan = await planRebalanceToAllocations(plannerContext);
           break;
-        case 'withdraw':
+        case 'withdraw': {
+          const currentTotal = Object.values<NatAmount>(currentBalances).reduce(
+            (acc, amount) => acc + amount.value,
+            0n,
+          );
+          const { amount } = flowDetail;
           plan = await planWithdrawFromAllocations({
             ...plannerContext,
+            // Clamp withdrawals to the total current balance.
+            amount:
+              currentTotal < amount.value
+                ? AmountMath.make(amount.brand, currentTotal)
+                : amount,
             toChain: flowDetail.toChain,
           });
           break;
+        }
         default:
-          logger.warn(`⚠️  Unknown flow type ${type}`);
+          console.warn(logPrefix, `⚠️  Unknown flow type ${type}`);
           return;
       }
       (logContext as any).plan = plan;
 
-      if (plan.flow.length > 0) {
-        const planOrSteps = plan.order ? plan : plan.flow;
-        await settle('resolvePlan', [...scope, planOrSteps, ...versions], {
-          plan,
-        });
-      } else {
-        const reason = 'Nothing to do for this operation.';
-        await settle('rejectPlan', [...scope, reason, ...versions]);
-      }
+      const planOrSteps = plan.order ? plan : plan.flow;
+      const observations: PlanObservations | undefined = flowDetail.agent
+        ? {
+            balances: Object.fromEntries(
+              Object.entries(currentBalances).map(([place, amount]) => [
+                place,
+                amount.value,
+              ]),
+            ),
+            instrumentTvls,
+          }
+        : undefined;
+      const args: Parameters<PortfolioPlanner['resolvePlan']> = observations
+        ? [...scope, planOrSteps, ...versions, observations]
+        : [...scope, planOrSteps, ...versions];
+      return settle('resolvePlan', args, {
+        plan,
+      });
     } catch (err) {
       annotateError(err, inspect(logContext, { depth: 4 }));
-      if (err instanceof UserInputError || err instanceof NoSolutionError) {
-        await settle('rejectPlan', [...scope, err.message, ...versions], {
+      if (
+        err instanceof UserInputError ||
+        err instanceof NoSolutionError ||
+        err instanceof TargetBalanceError
+      ) {
+        return settle('rejectPlan', [...scope, err.message, ...versions], {
           cause: err,
         }).catch(err2 => {
           throw AggregateError([err, err2]);
@@ -402,63 +606,151 @@ export const processPortfolioEvents = async (
       }
     }
   };
+  const autoPowers: AutoPowers = {
+    autoClaimConfig,
+    autoClaimUusdcThresholds,
+    autoRebalance,
+    console,
+    depositBrand,
+    feeBrand,
+    exchangeRates,
+    gasCosts,
+    gasEstimator,
+    getWalletInvocationUpdate,
+    inspectForStdout,
+    instrumentBlocks,
+    instrumentLiquidity,
+    isDryRun,
+    makeNonce,
+    network,
+    merklClient,
+    oneInchClient,
+    planRebalanceToAllocations,
+    portfoliosPathPrefix,
+    postYdsTransaction,
+    usdcTokensByChain,
+    walletStore,
+    GAS_UNITS_PER_CLAIM,
+    GAS_UNITS_PER_SWAP,
+  };
+  const shouldClaim = (
+    portfolioKey: PortfolioKey,
+    status: StatusFor['portfolio'],
+  ): boolean => {
+    const { enabledAutoFeatures } = status;
+    if (!exchangeRates || !gasCosts || !enabledAutoFeatures?.claimRewards) {
+      return false;
+    }
+
+    // XXX It would be nice for PortfolioStatus to expose something for looking
+    // this up across planner restarts.
+    const lastAutoClaimTimestamp = autoClaimTimestamps.get(portfolioKey);
+    if (
+      lastAutoClaimTimestamp &&
+      now() - lastAutoClaimTimestamp < MIN_AUTO_CLAIM_INTERVAL_MS
+    ) {
+      return false;
+    }
+
+    const cachedBalanceData = balanceCache.get(portfolioKey);
+    if (!cachedBalanceData) return false;
+
+    const claimFrom = pickAutoClaimSources(
+      cachedBalanceData.tokenBalances,
+      autoPowers,
+      getOwn(autoClaimUusdcThresholds || {}, portfolioKey),
+      1,
+    );
+    return !!claimFrom;
+  };
+  const shouldRebalance = (
+    portfolioKey: PortfolioKey,
+    status: StatusFor['portfolio'],
+    oldBalancesTimestamp: undefined | IsoTimestamp,
+  ): boolean => {
+    const { enabledAutoFeatures, targetAllocation } = status;
+    if (!enabledAutoFeatures?.rebalance || !targetAllocation) return false;
+
+    // If we don't have new balance information, there's no point in checking.
+    const cachedBalanceData = balanceCache.get(portfolioKey);
+    if (!cachedBalanceData) return false;
+    const { isoTimestamp, uusdcBalances } = cachedBalanceData;
+    if (isoTimestamp === oldBalancesTimestamp) return false;
+    const oldState = memory.snapshots.get(portfolioKey)!;
+    oldState.balancesTimestamp = isoTimestamp;
+
+    // XXX We should refactor to avoid adding back unchanged balances.
+    const candidateTargets = {
+      ...uusdcBalances,
+      ...computeTargetBalances({
+        brand: depositBrand,
+        currentBalances: uusdcBalances,
+        network,
+        targetAllocation,
+        instrumentBlocks,
+        instrumentLiquidity,
+        withdrawalLiquidityLimitBps: WITHDRAWAL_LIQUIDITY_LIMIT_BPS,
+      }),
+    };
+    const rebalanceDetail = checkAutoRebalance(
+      targetAllocation,
+      uusdcBalances,
+      candidateTargets,
+      autoRebalance,
+    );
+    return !!rebalanceDetail;
+  };
   const handledPortfolioKeys = new Set<string>();
   // prettier-ignore
   const handlePortfolio = async (portfolioKey: PortfolioKey, eventRecord: EventRecord) => {
     if (handledPortfolioKeys.has(portfolioKey)) return;
     handledPortfolioKeys.add(portfolioKey);
     const path = `${portfoliosPathPrefix}.${portfolioKey}`;
-    const readOpts: ReadVstorageSimpleOpts = {
-      minBlockHeight: eventRecord.blockHeight,
-      retries: 4,
-    };
+    const readOpts: ReadVstorageSimpleOpts =
+      { minBlockHeight: eventRecord.blockHeight, retries: 4 };
     await null;
     try {
-      const [statusCapdata, flowKeysResp] = await Promise.all([
-        readStreamCellValue(vstorage, path, readOpts),
-        readStorageMeta(vstorage, `${path}.flows`, 'children', readOpts),
-      ]);
-      const status = marshaller.fromCapData(statusCapdata);
+      const statusCapdata = await readStreamCellValue(vstorage, path, readOpts);
+      const status = marshaller.fromCapData(statusCapdata) as StatusFor['portfolio'];
       mustMatch(status, PortfolioStatusShapeExt, path);
-      const flowKeys = new Set(flowKeysResp.result.children as string[]);
+      portfolioRecordForKey.set(portfolioKey, { status, atBlockHeight: eventRecord.blockHeight });
+      const fingerprint = fingerprintPortfolioState(status, { marshaller });
 
-      const { depositAddress } = status;
-      if (depositAddress) {
-        setPortfolioKeyForDepositAddr(depositAddress, portfolioKey);
-      }
-
-      // If this (portfolio, flows) data hasn't changed since our last
-      // successful submission, there's no point in trying again.
-      memory.snapshots ||= new Map();
+      // If status hasn't changed, there's no point in trying anything.
       const oldState = memory.snapshots.get(portfolioKey);
-      const oldFingerprint = oldState?.fingerprint;
-      const fingerprint = fingerprintPortfolioState(status, flowKeys, { marshaller });
-      if (fingerprint === oldFingerprint) {
-        assert(oldState);
+      if (oldState && fingerprint === oldState.fingerprint) {
         if (!oldState.repeats) console.warn(`⚠️  Ignoring unchanged ${path}`);
         oldState.repeats += 1;
         return;
       }
 
-      // If any in-progress flows need activation (as indicated by lacking a
-      // dedicated vstorage node) and there is not already a running flow, then
-      // find the first such flow and respond to it. Responding to the rest now
-      // is pointless because acceptance of the first submission would
-      // invalidate the others as stale, but we'll see them again when such
-      // acceptance prompts changes to the portfolio status.
-      for (const [flowKey, flowDetail] of typedEntries(status.flowsRunning || {})) {
-        // If vstorage has a node for this flow then we've already responded.
-        if (flowKeys.has(flowKey)) {
-          if (await isActiveFlow(portfolioKey, flowKey, readOpts)) return;
-          continue;
-        }
-        await runWithFlowTrace(
-          portfolioKey, flowKey,
-          () => startFlow(status, portfolioKey, flowKey, flowDetail),
-        );
+      // Scan flows in order, aborting upon encountering one that is already
+      // running but otherwise initiating the first one that needs it.
+      // Responding to later ones is pointless because acceptance of the first
+      // submission would invalidate the others as stale, but we'll see them
+      // again when such acceptance prompts changes to the portfolio status.
+      const flowsEntries = typedEntries(status.flowsRunning || {}).sort(
+        ([a], [b]) => naturalCompare(a, b),
+      );
+      let txHash: string | undefined;
+      for (const [flowKey, flowDetail] of flowsEntries) {
+        const { awaitingSteps } = flowDetail;
+        const flowStatus: StatusFor['flow']['state'] | 'INIT' =
+          { __proto__: null, true: 'INIT', false: 'run' }[`${awaitingSteps}`] ??
+          // TODO(https://github.com/Agoric/agoric-sdk/pull/12753): This
+          // fallback can be removed once we're certain that every entry in
+          // `flowsRunning` is guaranteed to have a boolean `awaitingSteps`.
+          (await getFlowStatus(portfolioKey, flowKey, readOpts)) ??
+          'INIT';
+
+        // 'run' is the only non-terminal status.
+        if (flowStatus === 'run') break;
+        if (flowStatus !== 'INIT') continue;
+
+        txHash = await startFlow(status, portfolioKey, flowKey, flowDetail);
         break;
       }
-      memory.snapshots.set(portfolioKey, { fingerprint, repeats: 0 });
+      memory.snapshots.set(portfolioKey, { fingerprint, txHash: txHash ?? null, repeats: 0 });
     } catch (err) {
       const age = blockHeight - eventRecord.blockHeight;
       if (err.code === STALE_RESPONSE) {
@@ -509,6 +801,102 @@ export const processPortfolioEvents = async (
       await handlePortfolio(portfolioKey, eventRecord);
     }
   }
+
+  const balanceRefreshPs = new Map<
+    PortfolioKey,
+    Promise<{ balances: UusdcBalances; timestamp: IsoTimestamp }>
+  >();
+  const maybeMakeFlow = async (
+    portfolioKey: PortfolioKey,
+    status: StatusFor['portfolio'],
+    maybeSendTx: (balances: UusdcBalances) => Promise<string | undefined>,
+  ): Promise<string | undefined> => {
+    const { balances, timestamp: balancesTimestamp } = await provideLazyMap(
+      balanceRefreshPs,
+      portfolioKey,
+      async () => {
+        const freshBalances = await getFreshBalances(portfolioKey, status);
+        const freshTimestamp = balanceCache.get(portfolioKey)!.isoTimestamp;
+        const oldState = memory.snapshots.get(portfolioKey)!;
+        oldState.balancesTimestamp = freshTimestamp;
+        return { balances: freshBalances, timestamp: freshTimestamp };
+      },
+    );
+    const txHash = await maybeSendTx(balances);
+    if (!txHash) return undefined;
+    memory.snapshots.set(portfolioKey, {
+      fingerprint: fingerprintPortfolioState(status, { marshaller }),
+      txHash,
+      repeats: 0,
+      balancesTimestamp,
+    });
+    return txHash;
+  };
+
+  await makeWorkPool(portfolioRecordForKey, undefined, async entry => {
+    const [portfolioKey, portfolioRecord] = entry;
+    const { status } = portfolioRecord;
+
+    // If the portfolio already has a running flow or hasn't changed since our
+    // last successful submission, there's nothing to do now.
+    if (Object.keys(status.flowsRunning || {}).length > 0) return;
+    const fingerprint = fingerprintPortfolioState(status, { marshaller });
+    const oldState = provideLazyMap(memory.snapshots, portfolioKey, () => ({
+      fingerprint,
+      repeats: 0,
+      txHash: null,
+    }));
+    if (oldState.txHash && fingerprint === oldState.fingerprint) return;
+    const { balancesTimestamp } = oldState;
+
+    await null;
+
+    try {
+      // TODO(AGO-562): auto-claim
+      if (false && shouldClaim(portfolioKey, status)) {
+        const txHash = await maybeMakeFlow(
+          portfolioKey,
+          status,
+          async _balances =>
+            maybeAutoClaim(
+              status,
+              portfolioKey,
+              // TODO(AGO-625): Refresh reward token balances as well.
+              // Copy relevant code from YDS.
+              balanceCache.get(portfolioKey)!.tokenBalances,
+              autoPowers,
+            ),
+        );
+        if (txHash) {
+          autoClaimTimestamps.set(portfolioKey, now());
+          return;
+        }
+      }
+    } catch (err) {
+      const msg = `[${portfolioKey}.autoClaim] ⚠️ Failure ${err?.name}: ${err?.message}`;
+      console.warn(msg, err);
+      return;
+    }
+
+    try {
+      if (shouldRebalance(portfolioKey, status, balancesTimestamp)) {
+        const txHash = await maybeMakeFlow(
+          portfolioKey,
+          status,
+          async balances =>
+            maybeAutoRebalance(status, portfolioKey, balances, autoPowers),
+        );
+        if (txHash) return;
+      }
+    } catch (err) {
+      const msg = `[${portfolioKey}.autoRebalance] ⚠️ Failure ${err?.name}: ${err?.message}`;
+      console.warn(msg, err);
+      return;
+    }
+
+    // Avoid no-useless-return lint issues.
+    null;
+  }).done;
 };
 
 export const processPendingTxEvents = async (
@@ -522,7 +910,9 @@ export const processPendingTxEvents = async (
     log = () => {},
     vstoragePathPrefixes: { pendingTxPathPrefix },
     pendingTxAbortControllers,
+    kvStore,
   } = txPowers;
+  await null;
   for (const { path, value: cellJson } of events) {
     const errLabel = `🚨 Failed to process pending tx ${path}`;
     let data;
@@ -544,36 +934,92 @@ export const processPendingTxEvents = async (
           abortController.abort(reason);
           pendingTxAbortControllers.delete(txId);
         }
+        if (
+          data.status === TxStatus.SUCCESS ||
+          data.status === TxStatus.FAILED
+        ) {
+          setResolvedTx(kvStore, txId, data.status);
+          deleteDerivedOutcome(kvStore, txId);
+        }
         continue;
       }
-      if (!RESOLVER_SUPPORTED_TRANSACTIONS.includes(data.type)) continue;
+      if (RESOLVER_IGNORED_PENDINGTX_TYPES.includes(data.type)) {
+        setIgnoredTx(kvStore, txId, data.type);
+        continue;
+      }
 
       mustMatch(data, PublishedTxShape, `${path} index -1`);
       const tx = { txId, ...data } as PendingTx;
-
-      // Skip if a watcher is already running for this txId.
-      if (pendingTxAbortControllers.has(txId)) {
-        log(`Watcher already active for ${txId}, skipping`);
-        continue;
-      }
-
-      log('New pending tx', tx);
-
-      const abortController = provideLazyMap(
-        pendingTxAbortControllers,
-        txId,
-        () => txPowers.makeAbortController(),
-      );
-
-      // Tx resolution is non-blocking.
-      void handlePendingTxFn(tx, {
-        ...txPowers,
-        signal: abortController.signal,
-      }).finally(() => {
-        pendingTxAbortControllers.delete(txId);
-      });
+      // Don't bound the event concurrency.
+      void startPendingTxIfCurrent(
+        tx,
+        'event',
+        txPowers,
+        handlePendingTxFn,
+      ).catch(err => error(errLabel, data, err));
     } catch (err) {
       error(errLabel, data, err);
+    }
+  }
+};
+
+/**
+ * Synchronously claim a txId before starting any asynchronous watcher work.
+ *
+ * Startup history and live subscription processing both route through this
+ * function so one path cannot start a duplicate watcher after the other path
+ * has already observed resolution, ignored status, or an active watcher.
+ */
+export const startPendingTxIfCurrent = async (
+  tx: PendingTx,
+  source: PendingTxSource,
+  txPowers: HandlePendingTxOpts,
+  handlePendingTxFn = handlePendingTx,
+  handleOpts: Partial<HandlePendingTxOpts> = {},
+) => {
+  const { kvStore, log = () => {}, pendingTxAbortControllers } = txPowers;
+  const { txId } = tx;
+
+  if (getResolvedTx(kvStore, txId) !== undefined) {
+    log(`Skipping ${source} pending tx ${txId}: already resolved`);
+    return;
+  }
+  if (getIgnoredTx(kvStore, txId) !== undefined) {
+    log(`Skipping ${source} pending tx ${txId}: ignored type`);
+    return;
+  }
+  if (pendingTxAbortControllers.has(txId)) {
+    const abortController = pendingTxAbortControllers.get(txId);
+    if (
+      source === 'startup' &&
+      handleOpts.txTimestampMs !== undefined &&
+      abortController
+    ) {
+      log(`Supplementing active watcher for ${txId} with startup lookback`);
+      return handlePendingTxFn(tx, {
+        ...txPowers,
+        ...handleOpts,
+        signal: abortController.signal,
+      });
+    }
+    log(`Watcher already active for ${txId}, skipping ${source}`);
+    return;
+  }
+
+  const abortController = txPowers.makeAbortController();
+  pendingTxAbortControllers.set(txId, abortController);
+  log(source === 'event' ? 'New pending tx' : 'Recovered pending tx', tx);
+
+  await null;
+  try {
+    await handlePendingTxFn(tx, {
+      ...txPowers,
+      ...handleOpts,
+      signal: abortController.signal,
+    });
+  } finally {
+    if (pendingTxAbortControllers.get(txId) === abortController) {
+      pendingTxAbortControllers.delete(txId);
     }
   }
 };
@@ -597,65 +1043,64 @@ export const pickBalance = (
  * Process each initially-present pending transaction based on its age (i.e.,
  * scanning EVM logs if the transaction is old).
  */
-export const processInitialPendingTransactions = async (
-  initialPendingTxData: PendingTxRecord[],
+export const makeStartupPendingTxProcessor = (
+  initialPendingTxData: AnyIterable<PendingTxRecord | null>,
   powers: HandlePendingTxOpts & { cosmosRpc: CosmosRPCClient },
   handlePendingTxFn = handlePendingTx,
 ) => {
-  const { cosmosRpc, ...txPowers } = powers;
-  const {
-    error = () => {},
-    log = () => {},
-    pendingTxAbortControllers,
-  } = txPowers;
-
-  log(`Processing ${initialPendingTxData.length} pending transactions`);
-
-  // Cache timestamps for block heights to avoid duplicate RPC calls
-
+  // Cache timestamps for block heights to avoid duplicate RPC calls.
   const blockHeightToTimestamp = new Map<bigint, Promise<number>>();
 
-  await makeWorkPool(initialPendingTxData, undefined, async pendingTxRecord => {
-    const { blockHeight, tx } = pendingTxRecord;
+  const { cosmosRpc, ...txPowers } = powers;
+  const { error = () => {}, log = () => {} } = txPowers;
 
-    if (!RESOLVER_SUPPORTED_TRANSACTIONS.includes(tx.type)) return;
+  return makeWorkPool(
+    initialPendingTxData,
+    undefined,
+    async pendingTxRecord => {
+      if (pendingTxRecord == null) {
+        return;
+      }
+      const { blockHeight, tx } = pendingTxRecord;
 
-    const timestampMs = await provideLazyMap(
-      blockHeightToTimestamp,
-      blockHeight,
-      async () => {
-        const resp = await cosmosRpc.request('block', {
-          height: `${blockHeight}`,
-        });
-        const date = new Date(resp.block.header.time);
-        return date.getTime();
-      },
-    ).catch(err => {
-      const msg = `🚨 Couldn't get block time for pending tx ${tx.txId} at height ${blockHeight}`;
-      error(msg, err);
-    });
+      if (!RESOLVER_SUPPORTED_TRANSACTIONS.includes(tx.type)) return;
 
-    if (timestampMs === undefined) return;
+      const timestampMs = await provideLazyMap(
+        blockHeightToTimestamp,
+        blockHeight,
+        async () => {
+          const resp = await cosmosRpc.request('block', {
+            height: `${blockHeight}`,
+          });
+          const date = new Date(resp.block.header.time);
+          return date.getTime();
+        },
+      ).catch(err => {
+        const msg = `🚨 Couldn't get block time for pending tx ${tx.txId} at height ${blockHeight}`;
+        error(msg, err);
+      });
 
-    log(`Processing pending tx ${tx.txId} with lookback`);
+      if (timestampMs === undefined) return;
 
-    const abortController = provideLazyMap(
-      pendingTxAbortControllers,
-      tx.txId,
-      () => txPowers.makeAbortController(),
-    );
+      log(`Processing pending tx ${tx.txId} with lookback`);
 
-    // XXX: This should optimize blockchain scanning by reusing state across
-    // transactions. For details, see
-    // https://github.com/Agoric/agoric-sdk/issues/11945
-    void handlePendingTxFn(tx, {
-      ...txPowers,
-      txTimestampMs: timestampMs,
-      signal: abortController.signal,
-    }).finally(() => {
-      pendingTxAbortControllers.delete(tx.txId);
-    });
-  }).done;
+      // XXX: This should optimize blockchain scanning by reusing state across
+      // transactions. For details, see
+      // https://github.com/Agoric/agoric-sdk/issues/11945
+
+      // Bound timestamp lookup and dispatch, not the lifetime of the watcher.
+      const watcherP = startPendingTxIfCurrent(
+        tx,
+        'startup',
+        txPowers,
+        handlePendingTxFn,
+        { txTimestampMs: timestampMs },
+      );
+      void watcherP.catch(err => {
+        error(`🚨 Failed to handle startup pending tx ${tx.txId}`, tx, err);
+      });
+    },
+  );
 };
 
 export const startEngine = async (
@@ -665,31 +1110,140 @@ export const startEngine = async (
     contractInstance,
     depositBrandName,
     feeBrandName,
+    balanceCacheTtlMs,
   }: {
     isDryRun?: boolean;
     contractInstance: string;
     depositBrandName: string;
     feeBrandName: string;
+    balanceCacheTtlMs?: number;
   },
 ) => {
-  const { evmCtx, rpc, signingSmartWalletKit } = powers;
+  const {
+    console = globalThis.console,
+    evmCtx,
+    rpc,
+    signingSmartWalletKit,
+    makeNonce,
+    getExchangeRates,
+    getGasCosts,
+    getInstrumentSnapshot,
+    getPortfolioSummaries,
+    now,
+  } = powers;
+  const { kvStore } = evmCtx;
   const vstoragePathPrefixes = makeVstoragePathPrefixes(contractInstance);
   const { portfoliosPathPrefix, pendingTxPathPrefix } = vstoragePathPrefixes;
   await null;
   const { query, marshaller } = signingSmartWalletKit;
 
-  const vbankAssets: AssetInfo[] = (
-    await query.readPublished('agoricNames.vbankAsset')
-  ).map(([_ibcDenom, asset]) => asset);
+  const ydsFetchers = {
+    exchangeRates: getExchangeRates,
+    gasCosts: getGasCosts,
+    instrumentSnapshot: getInstrumentSnapshot,
+  } as const;
+  const ydsState = {
+    exchangeRates: undefined as RewardTokenRate[] | undefined,
+    gasCosts: undefined as ChainGasState[] | undefined,
+    instrumentSnapshot: undefined as InstrumentSnapshot | undefined,
+  };
+  const refreshYdsState = async () =>
+    Promise.all(
+      typedEntries(ydsFetchers).map(
+        async <K extends keyof typeof ydsFetchers>([key, fetcher]: [
+          K,
+          (typeof ydsFetchers)[K],
+        ]) => {
+          await null;
+          try {
+            const newValue = (await fetcher?.()) as (typeof ydsState)[K];
+            if (newValue) ydsState[key] = newValue;
+          } catch (err) {
+            console.error(`🚨 [refreshYdsState.${key}]`, err);
+          }
+        },
+      ),
+    );
+
+  /** Instrument observations are reported per plan; blocks steer planning. */
+  const ydsPowers = () => {
+    const { exchangeRates, gasCosts, instrumentSnapshot } = ydsState;
+    return {
+      exchangeRates,
+      gasCosts,
+      instrumentBlocks: instrumentSnapshot?.blocks,
+      instrumentLiquidity: instrumentSnapshot?.liquidity,
+      instrumentTvls: instrumentSnapshot?.tvls ?? {},
+    };
+  };
+
+  const [vbankAssetCapData] = await Promise.all([
+    readStreamCellValue(query.vstorage, 'published.agoricNames.vbankAsset', {
+      retries: 4,
+    }),
+    refreshYdsState(),
+  ]);
+  const vbankAssets: AssetInfo[] = marshaller
+    .fromCapData(vbankAssetCapData)
+    .map(([_ibcDenom, asset]) => asset);
   const depositAsset =
     vbankAssets.find(asset => asset.issuerName === depositBrandName) ||
     Fail`Could not find vbankAsset for ${q(depositBrandName)}`;
+  const depositBrand = depositAsset.brand as Brand<'nat'>;
   const feeAsset =
     vbankAssets.find(asset => asset.issuerName === feeBrandName) ||
     Fail`Could not find vbankAsset for ${q(feeBrandName)}`;
 
-  const deferrals = [] as EventRecord[];
-  const portfoliosMemory: PortfoliosMemory = { deferrals };
+  const portfoliosMemory = makePortfoliosMemory({ balanceCacheTtlMs, now });
+  const { balanceCache, deferrals, portfolioRecordForKey } = portfoliosMemory;
+
+  const updatePortfolioBalances = async () => {
+    await null;
+    const errContext: Record<string, unknown> = Object.create(null);
+    try {
+      const autoPortfolios = partialMap(
+        [...portfolioRecordForKey],
+        ([portfolioKey, record]) => {
+          const auto = record.status.enabledAutoFeatures;
+          return (auto?.claimRewards || auto?.rebalance) && portfolioKey;
+        },
+      );
+      errContext.autoPortfolios = autoPortfolios;
+      const summaries = await getPortfolioSummaries?.(autoPortfolios);
+      if (!summaries) return;
+      for (const { portfolioId, latestSnapshot } of summaries) {
+        if (!latestSnapshot) continue;
+        errContext[portfolioId] = latestSnapshot;
+        const { tokenBalances } = latestSnapshot;
+
+        // This data might be more stale than that of our own balance queries,
+        // but those don't yet update reward token balances.
+        // TODO(AGO-625): Revisit that.
+        const isoTimestamp = normalizeIsoTimestamp(latestSnapshot.ts);
+        const found = balanceCache.get(portfolioId);
+        if (found && found.isoTimestamp >= isoTimestamp) {
+          found.tokenBalances = tokenBalances;
+        } else {
+          const uusdcBalances = normalizeYdsPortfolioBalances(
+            latestSnapshot,
+            depositBrand,
+          );
+          balanceCache.set(portfolioId, {
+            isoTimestamp,
+            uusdcBalances,
+            tokenBalances,
+          });
+        }
+        delete errContext[portfolioId];
+      }
+    } catch (err) {
+      console.error(
+        '🚨 [updatePortfolioBalances]',
+        err,
+        ...(Object.keys(errContext).length >= 1 ? [errContext] : []),
+      );
+    }
+  };
 
   const blockHeightFromSubscriptionResponse = (resp: SubscriptionResponse) => {
     const { type: respType, value: respData } = resp;
@@ -704,7 +1258,7 @@ export const startEngine = async (
           `🚨 Attempting to read block height from unexpected response type ${respType}`,
           respData,
         );
-        const obj = values(respData)[0];
+        const obj = Object.values(respData)[0];
         // @ts-expect-error
         return BigInt(obj.height ?? obj.blockHeight ?? obj.block_height);
       }
@@ -717,6 +1271,7 @@ export const startEngine = async (
     "tm.event = 'NewBlock'",
   ];
   const responses = rpc.subscribeAll(subscriptionFilters);
+
   const readyResult = await responses.next();
   if (readyResult.done !== false || readyResult.value !== undefined) {
     console.error('🚨 Unexpected non-undefined ready signal', readyResult);
@@ -725,13 +1280,11 @@ export const startEngine = async (
 
   // TODO(#12391): Verify consumption of paginated data.
   const [pendingTxKeysResp, portfolioKeysResp] = await Promise.all(
-    [pendingTxPathPrefix, portfoliosPathPrefix].map(async vstoragePath => {
-      const opts = { kind: 'children' } as const;
-      const resp = await query.vstorage.readStorageMeta(vstoragePath, opts);
-      typeof resp.blockHeight === 'bigint' ||
-        Fail`blockHeight ${resp.blockHeight} must be a bigint`;
-      return resp;
-    }),
+    [pendingTxPathPrefix, portfoliosPathPrefix].map(vstoragePath =>
+      readStorageMeta(query.vstorage, vstoragePath, 'children', {
+        retries: 4,
+      }),
+    ),
   );
   const initialBlockHeight = [pendingTxKeysResp, portfolioKeysResp]
     .map(r => r.blockHeight as bigint)
@@ -741,39 +1294,43 @@ export const startEngine = async (
     portfolioKeysResp.result.children,
   ];
 
-  const portfolioKeyForDepositAddr = new Map() as Map<Bech32Address, string>;
+  // Process newest pending transactions first so active user actions get
+  // handled before older backlog during planner restarts.
+  pendingTxKeys.sort((a: string, b: string) => naturalCompare(b, a));
+
   const processPortfolioPowers: ProcessPortfolioPowers = Object.freeze({
     ...powers,
+    console,
     isDryRun,
-    depositBrand: depositAsset.brand as Brand<'nat'>,
+    depositBrand,
     feeBrand: feeAsset.brand as Brand<'nat'>,
     vstoragePathPrefixes,
-    portfolioKeyForDepositAddr,
     evmProviders: evmCtx.evmProviders,
+    ...ydsPowers(),
   });
-  await makeWorkPool(portfolioKeys, undefined, async portfolioKey => {
-    const { streamCellJson, event } = makeVstorageEvent(
-      0n,
-      portfoliosPathPrefix,
-      harden({ addPortfolio: portfolioKey }) as StatusFor['portfolios'],
-      marshaller,
-    );
-    const eventRecord: EventRecord = {
-      blockHeight: initialBlockHeight,
-      type: 'kvstore',
-      event,
-    };
-    await processPortfolioEvents(
-      [{ path: portfoliosPathPrefix, value: streamCellJson, eventRecord }],
-      initialBlockHeight,
-      portfoliosMemory,
-      processPortfolioPowers,
-    );
-  }).done;
-
-  // Map to track AbortControllers for each pending transaction
-  // This allows aborting watchers when transactions are manually resolved
-  const pendingTxAbortControllers = new Map<TxId, AbortController>();
+  const portfolioScanner = makeWorkPool(
+    portfolioKeys,
+    undefined,
+    async portfolioKey => {
+      const { streamCellJson, event } = makeVstorageEvent(
+        0n,
+        portfoliosPathPrefix,
+        harden({ addPortfolio: portfolioKey }) as StatusFor['portfolios'],
+        marshaller,
+      );
+      const eventRecord: EventRecord = {
+        blockHeight: initialBlockHeight,
+        type: 'kvstore',
+        event,
+      };
+      await processPortfolioEvents(
+        [{ path: portfoliosPathPrefix, value: streamCellJson, eventRecord }],
+        initialBlockHeight,
+        portfoliosMemory,
+        processPortfolioPowers,
+      );
+    },
+  );
 
   const txPowers: HandlePendingTxOpts = Object.freeze({
     ...evmCtx,
@@ -782,48 +1339,100 @@ export const startEngine = async (
     error: console.error.bind(console),
     marshaller,
     signingSmartWalletKit,
+    makeNonce,
     vstoragePathPrefixes,
-    pendingTxAbortControllers,
+    // Map to track AbortControllers for each pending transaction
+    // This allows aborting watchers when transactions are manually resolved
+    pendingTxAbortControllers: new Map<TxId, AbortController>(),
+    pendingTxSettlementPromises: new Map<TxId, Promise<void>>(),
+    runLookbackScan: makeKeyedConcurrencyLimiter(LOOKBACK_RPC_CONCURRENCY),
   });
   console.warn(`Found ${pendingTxKeys.length} pending transactions`);
 
-  const initialPendingTxData: PendingTxRecord[] = [];
-  await makeWorkPool(pendingTxKeys, undefined, async (txId: TxId) => {
-    const path = `${pendingTxPathPrefix}.${txId}`;
-    await null;
-    let streamCellJson;
-    let data;
-    try {
-      const metaResponse = await readStorageMeta(query.vstorage, path, 'data', {
-        retries: 4,
-      });
-      streamCellJson = metaResponse.result.value;
-      const streamCell = parseStreamCell(streamCellJson, path);
-      const marshalledData = parseStreamCellValue(streamCell, -1, path);
-      data = marshaller.fromCapData(marshalledData);
-      if (
-        data?.status !== TxStatus.PENDING ||
-        !RESOLVER_SUPPORTED_TRANSACTIONS.includes(data.type)
-      )
-        return;
-      mustMatch(harden(data), PublishedTxShape, path);
-      initialPendingTxData.push({
-        blockHeight: BigInt(streamCell.blockHeight),
-        tx: { txId, ...data },
-      });
-    } catch (err) {
-      const errLabel = `🚨 Failed to read old pending tx ${path}`;
-      console.error(errLabel, data || streamCellJson, err);
-    }
-  }).done;
+  const capacity = 10;
+  // Filter out cache hits up front so they don't consume rate-limiter slots
+  const pendingTxKeysToRead = (pendingTxKeys as TxId[]).filter(
+    txId =>
+      getResolvedTx(kvStore, txId) === undefined &&
+      getIgnoredTx(kvStore, txId) === undefined,
+  );
+  const cacheHits = pendingTxKeys.length - pendingTxKeysToRead.length;
+  console.warn(
+    `pendingTx cache: ${cacheHits} hits, ${pendingTxKeysToRead.length} to read from vstorage`,
+  );
+  const throttledPendingTxKeys = rateLimitedSource({
+    policy: { quota: capacity, windowMs: 1000 },
+    powers: { now, setTimeout: powers.setTimeout },
+    source: pendingTxKeysToRead,
+  });
 
-  if (initialPendingTxData.length > 0) {
-    // Process initial transactions in lookback mode upon planner startup
-    await processInitialPendingTransactions(initialPendingTxData, {
-      ...txPowers,
-      cosmosRpc: rpc,
-    });
-  }
+  const historyScanReader = makeWorkPool(
+    throttledPendingTxKeys,
+    { capacity },
+    async (txId: TxId) => {
+      if (
+        getResolvedTx(kvStore, txId) !== undefined ||
+        getIgnoredTx(kvStore, txId) !== undefined
+      ) {
+        return null;
+      }
+      const path = `${pendingTxPathPrefix}.${txId}`;
+      await null;
+      let streamCellJson;
+      let data;
+      try {
+        const metaResponse = await readStorageMeta(
+          query.vstorage,
+          path,
+          'data',
+          { retries: 4 },
+        );
+        streamCellJson = metaResponse.result.value;
+        const streamCell = parseStreamCell(streamCellJson, path);
+        const marshalledData = parseStreamCellValue(streamCell, -1, path);
+        data = marshaller.fromCapData(marshalledData);
+        if (data?.status !== TxStatus.PENDING) {
+          // Backfill the cache so subsequent restarts skip this read.
+          if (
+            data?.status === TxStatus.SUCCESS ||
+            data?.status === TxStatus.FAILED
+          ) {
+            setResolvedTx(kvStore, txId, data.status);
+            deleteDerivedOutcome(kvStore, txId);
+          }
+          return null;
+        }
+        if (RESOLVER_IGNORED_PENDINGTX_TYPES.includes(data.type)) {
+          setIgnoredTx(kvStore, txId, data.type);
+          return null;
+        }
+        mustMatch(harden(data), PublishedTxShape, path);
+        const record: PendingTxRecord = {
+          blockHeight: BigInt(streamCell.blockHeight),
+          tx: { txId, ...data },
+        };
+        return record;
+      } catch (err) {
+        const errLabel = `🚨 Failed to read old pending tx ${path}`;
+        console.error(errLabel, data || streamCellJson, err);
+      }
+      return null;
+    },
+  );
+
+  const pendingTxRecords = (async function* () {
+    for await (const [record, _nonce] of historyScanReader) yield record;
+  })();
+  const startupPendingTxProcessor = makeStartupPendingTxProcessor(
+    pendingTxRecords,
+    { ...txPowers, cosmosRpc: rpc },
+  );
+
+  // Propagate tx processing failures into the subscription we're about to consume.
+  void startupPendingTxProcessor.done.catch(err => responses.throw(err));
+
+  // Process all existing portfolios before consuming new-block events.
+  await portfolioScanner.done;
 
   // console.warn('consuming events');
   for await (const respContainer of responses) {
@@ -886,19 +1495,17 @@ export const startEngine = async (
         compareBigints(a.eventRecord.blockHeight, b.eventRecord.blockHeight) ||
         naturalCompare(a.path, b.path),
     );
-    // Process concurrently: pending tx watchers must subscribe to EVM events
-    // ASAP to avoid missing transactions that settle while portfolio
-    // processing (balance queries, planning, tx submission) is in progress.
+    // Pending tx watchers must subscribe to EVM events ASAP to avoid missing
+    // transactions, so process them concurrently with portfolio events.
     await Promise.all([
-      processPortfolioEvents(
-        portfolioEvents,
-        respHeight,
-        portfoliosMemory,
-        processPortfolioPowers,
+      Promise.all([refreshYdsState(), updatePortfolioBalances()]).then(() =>
+        processPortfolioEvents(portfolioEvents, respHeight, portfoliosMemory, {
+          ...processPortfolioPowers,
+          ...ydsPowers(),
+        }),
       ),
       processPendingTxEvents(pendingTxEvents, handlePendingTx, txPowers),
     ]);
-
     console.log(
       inspectForStdout({
         blockHeight: respHeight,
@@ -909,8 +1516,7 @@ export const startEngine = async (
   }
 
   // We expect to run forever, but the server can terminate our connection.
-  await null;
-  const closeEvent = await Promise.race([rpc.closed(), Promise.resolve()]);
+  const closeEvent = await Promise.race([rpc.closed(), null]);
   if (closeEvent) {
     const { code, reason, wasClean } = closeEvent;
     const cleanly = q(wasClean ? 'cleanly' : 'not cleanly');
@@ -918,4 +1524,5 @@ export const startEngine = async (
   }
   Fail`⚠️ rpc.subscribeAll finished`;
 };
+
 harden(startEngine);
