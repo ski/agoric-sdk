@@ -5,7 +5,7 @@ import { makeTracer, VBankAccount } from '@agoric/internal';
 import { AmountMath } from '@agoric/ertp';
 import { ParamTypes } from '@agoric/governance';
 import { makeStorageNodeChild } from '@agoric/internal/src/lib-chainStorage.js';
-import { Stable, Stake } from '@agoric/internal/src/tokens.js';
+import { Stable } from '@agoric/internal/src/tokens.js';
 import {
   makeHistoryReviver,
   makeBoardRemote,
@@ -40,7 +40,7 @@ const trace = makeTracer('StartWF', 'verbose');
 // eslint-disable-next-line no-unused-vars
 const startFactoryInstance = (zoe, inst) => E(zoe).startInstance(inst);
 
-const StakeUnit = BigInt(10 ** Stake.displayInfo.decimalPlaces);
+const StableUnit = BigInt(10 ** Stable.displayInfo.decimalPlaces);
 
 /**
  * Publish an arbitrary wallet state so that clients can tell that a wallet has
@@ -106,13 +106,13 @@ export const startWalletFactory = async (
     },
     instance: { produce: instanceProduce },
     brand: {
-      consume: { [Stake.symbol]: provisionBrandP },
+      consume: { [Stable.symbol]: provisionBrandP },
     },
     issuer: {
       consume: { [Stable.symbol]: feeIssuerP },
     },
   },
-  { options: { perAccountInitialValue = (StakeUnit * 25n) / 100n } = {} } = {},
+  { options: { perAccountInitialValue = (StableUnit * 25n) / 100n } = {} } = {},
 ) => {
   // The wallet path is read by the cosmos side to check provisioning
   // See `WalletStoragePathSegment` and `GetSmartWalletState` in
@@ -320,7 +320,7 @@ export const WALLET_FACTORY_MANIFEST = {
       },
     },
     brand: {
-      consume: { [Stake.symbol]: 'zoe' },
+      consume: { [Stable.symbol]: 'zoe' },
     },
     issuer: {
       consume: { [Stable.symbol]: 'zoe' },
