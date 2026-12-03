@@ -1,6 +1,6 @@
 // @ts-check
 
-/** @typedef {'MOI' | 'BLD'} TokenKeyword */
+/** @typedef {'IST' | 'BLD'} TokenKeyword */
 
 /**
  * This is defined by ERTP. For dependency pragmatism it's repeated here. We

@@ -116,7 +116,9 @@ const trace = makeTracer('SmrtWlt');
  * of any brand outside agoricNames/the bank registry throws "cannot find/make purse" with no recovery path.
  * @typedef {object} SuggestIssuerAction
  * @property {'suggestIssuer'} method BridgeAction discriminator
- * @property {ERef<Issuer>} issuer the never-before-seen issuer to make a purse for
+ * @property {Issuer} issuer the never-before-seen issuer to make a purse for
+ *   (already resolved by the caller -- a BridgeAction is harden()ed and
+ *   marshalled as Passable before being sent, which a bare Promise is not)
  * @property {string} petname a display name for this issuer (wallet-local, confers no authority)
  */
 
@@ -1334,7 +1336,12 @@ export const prepareSmartWallet = (baggage, shared, setTestJig) => {
                   }
                   case 'suggestIssuer': {
                     // moimoi patch (issue #239/#245) — see the SuggestIssuerAction typedef above.
-                    return facets.helper.suggestIssuer(action.issuer, action.petname);
+                    // handleBridgeAction's callback must resolve void; the made Purse isn't
+                    // the caller's business here (it's observable via the wallet's purse list).
+                    return E.when(
+                      facets.helper.suggestIssuer(action.issuer, action.petname),
+                      () => {},
+                    );
                   }
                   default: {
                     throw Fail`invalid handle bridge action ${q(action)}`;

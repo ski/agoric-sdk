@@ -56,7 +56,9 @@ export const agoricNamesReserved = harden({
     timer: 'timer service',
   },
   vbankAsset: {
-    [Stake.denom]: Stake.proposedName,
+    // ADR 0165 (moimoi fork): Stake.denom === Stable.denom ('umoi', one bank-
+    // registered coin) -- a single entry covers both; Stake.symbol still
+    // resolves via basic-behaviors.js's addBankAssets to the same issuer/brand.
     [Stable.denom]: Stable.proposedName,
   },
   installation: {
