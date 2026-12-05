@@ -1,0 +1,12 @@
+{
+  "consume": {
+    "zoe": true,
+    "agoricNames": true,
+    "board": true,
+    "chainStorage": true,
+    "namesByAddress": true
+  },
+  "produce": {
+    "attentionPoolKit": true
+  }
+}
