@@ -2,12 +2,15 @@
   "consume": {
     "zoe": true,
     "agoricNames": true,
+    "agoricNamesAdmin": true,
     "board": true,
     "chainStorage": true,
     "chainTimerService": true,
     "namesByAddress": true
   },
-  "produce": {
-    "adPoolKit": true
+  "instance": {
+    "produce": {
+      "adPool": true
+    }
   }
 }
