@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
-# ADR 0170 (#593/#598) — deploy the Zoe Attention Pool contract onto the IONOS VPS chain as user `moimoi`.
+# ADR 0170 (#593/#598/#599) — deploy the Zoe Attention Pool contract onto the IONOS VPS chain as `moimoi`.
+#
+# Required env:
+#   MOIMOI_SETTLER_PUB  b64url Ed25519 pub whose signature authorizes a batch settle — the worker's platform
+#                       agent key (derived from PLATFORM_AGENT_SEED). Fixed at deploy; rotating it is a
+#                       re-deploy, on purpose.
 set -u
+
+# v1 shipped a pool whose settle was unreachable, so deposits could never be paid out (#599). Refuse to
+# repeat that: no settler key, no deploy. (Same guard deploy-generate-escrow-vps.sh carries, for the same
+# reason — it was the one line this script originally failed to copy.)
+[ -z "${MOIMOI_SETTLER_PUB:-}" ] && { echo 'MOIMOI_SETTLER_PUB not set — refusing to deploy a pool nothing can settle'; exit 1; }
+echo "  settler pub: $MOIMOI_SETTLER_PUB"
 export PATH=/usr/local/go/bin:/home/moimoi/agoric-sdk/bin:$PATH
 AGD=/home/moimoi/agoric-sdk/bin/agd
 S=/home/moimoi/agoric-sdk
@@ -30,11 +41,12 @@ echo '=== install attention-pool bundle ==='
 cd "$CSW" || exit 1
 $AGD tx swingset install-bundle "@$BUNDLE" $COMMON --gas 120000000 >/dev/null 2>&1; sleep 10
 
-echo '=== patch start-attention-pool.js with bundleId ==='
+echo '=== patch start-attention-pool.js with bundleId + settlerPub ==='
 cp "$AP/deploy/start-attention-pool.js" /tmp/attention-coreeval/start-attention-pool.js
 python3 -c "
 p='/tmp/attention-coreeval/start-attention-pool.js'
-s=open(p).read().replace('__BUNDLE_ID__', '$BUNDLE_ID')
+s=open(p).read().replace('__BUNDLE_ID__', '$BUNDLE_ID').replace('__SETTLER_PUB__', '$MOIMOI_SETTLER_PUB')
+assert '__BUNDLE_ID__' not in s and '__SETTLER_PUB__' not in s, 'placeholder left unsubstituted'
 open(p,'w').write(s)
 "
 
@@ -47,4 +59,16 @@ echo '  waiting ~50s for the voting period…'; sleep 50
 echo "  proposal $PID status: $($AGD query gov proposal "$PID" --node=$NODE -o json 2>/dev/null | python3 -c "import sys,json;d=json.load(sys.stdin);p=d.get('proposal',d);print(p.get('status'))" 2>/dev/null)"
 
 echo '=== verify ==='
-echo -n "moimoiAttentionPoolMeta: "; $AGD query vstorage data published.moimoiAttentionPoolMeta --node=$NODE -o json 2>/dev/null | head -c 200; echo
+echo -n "moimoiAttentionPoolMeta: "; $AGD query vstorage data published.moimoiAttentionPoolMeta --node=$NODE -o json 2>/dev/null | head -c 260; echo
+# The point of the `instance: {produce}` permit — if this is empty, the relay cannot resolve the contract
+# by name and settle will not work (the v1 failure mode).
+echo -n "agoricNames.instance.attentionPool: "
+$AGD query vstorage data published.agoricNames.instance --node=$NODE -o json 2>/dev/null | python3 -c "
+import sys,json
+try:
+  outer=json.loads(json.load(sys.stdin)['value']); cap=json.loads(outer['values'][-1])
+  body=cap['body'][1:] if cap['body'].startswith('#') else cap['body']
+  entries=json.loads(body)
+  names=[e[0] for e in entries]
+  print('REGISTERED' if 'attentionPool' in names else 'MISSING — relay cannot resolve it')
+except Exception as e: print('unreadable:', e)"
