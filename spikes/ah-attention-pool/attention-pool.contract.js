@@ -26,11 +26,33 @@
 import { AmountMath } from '@agoric/ertp';
 import { E, Far } from '@endo/far';
 import { M } from '@endo/patterns';
+import { canon, verifySig } from './cap-verify.js';
+
+const te = new TextEncoder();
+
+/**
+ * The exact bytes the platform signs to authorize ONE batch settlement. Scoped to the batch id, the pool, the
+ * total, AND the full recipient split — so a captured signature cannot be replayed against a different pool,
+ * a larger total, or a redirected payout, and is dead anyway once that `batchId` is in `settledBatches`.
+ * `canon` is the same sorted-key serialization `signed-cap.ts` uses, so the worker's copy stays byte-identical.
+ */
+export const settleBatchMsg = (batchId, poolId, totalAmount, recipients) =>
+  te.encode(
+    canon({
+      batchId: String(batchId),
+      op: 'settleAttentionBatch',
+      poolId: String(poolId),
+      recipients: recipients.map((r) => ({ address: String(r.address), value: String(r.value) })),
+      totalAmount: String(totalAmount),
+    }),
+  );
 
 export const start = async (zcf, privateArgs) => {
   const { Asset: assetBrand } = zcf.getTerms().brands;
-  const { namesByAddress, storageNode } = privateArgs || {};
+  const { namesByAddress, storageNode, settlerPub } = privateArgs || {};
   if (!namesByAddress) throw Error('namesByAddress required');
+  // Refuse to start a pool nothing can ever pay out — the v1 mistake this contract was revised to fix (#599).
+  if (!settlerPub) throw Error('settlerPub required (the key allowed to authorize a batch settle)');
 
   const { zcfSeat: poolSeat } = zcf.makeEmptySeatKit();
   /** @type {Map<string, bigint>} poolId -> remaining balance held for that pool */
@@ -45,9 +67,8 @@ export const start = async (zcf, privateArgs) => {
     await E(node).setValue(JSON.stringify({ poolId, remainingUist: String(pools.get(poolId) ?? 0n) }));
   };
 
-  const publicFacet = Far('AttentionPoolPublicFacet', {
-    /** Deposit into `poolId`. offerArgs: { poolId }. Ungated — anyone can fund anyone's pool. */
-    makeDepositInvitation: () =>
+  /** Deposit into `poolId`. offerArgs: { poolId }. Ungated — anyone can fund anyone's pool. */
+  const makeDepositInvitation = () =>
       zcf.makeInvitation(
         async (seat, offerArgs) => {
           try {
@@ -68,26 +89,38 @@ export const start = async (zcf, privateArgs) => {
         'depositAttention',
         undefined,
         M.splitRecord({ give: { Asset: M.any() } }),
-      ),
-    /** Current remaining balance for `poolId`. A scalar, so it survives an offer result. */
-    getPoolBalance: (poolId) => String(pools.get(poolId) ?? 0n),
-  });
+      );
 
-  const creatorFacet = Far('AttentionPoolCreatorFacet', {
-    /** Settle `totalAmount` out of `poolId` to `recipients` ({address, value}[], summing to totalAmount),
-     *  once per `batchId`. offerArgs: { batchId, poolId, totalAmount, recipients }. The settler gives and
-     *  wants nothing from Zoe directly (the payout goes to `recipients`' own depositFacets, not the
-     *  settler's seat) — release the settler's seat immediately so a throw below can never strand it. */
-    makeSettleBatchInvitation: () =>
+  /** SETTLE `totalAmount` out of `poolId` to `recipients` ({address, value}[], summing to totalAmount), once
+   *  per `batchId`. offerArgs: { batchId, poolId, totalAmount, recipients, sig }.
+   *
+   *  ⚠ This is a PUBLIC invitation gated by `sig`, NOT a creatorFacet method — the #599 correction. A
+   *  creatorFacet-only settle is unreachable: the core-eval resolves that kit into the bootstrap promise
+   *  space and nothing online holds the reference, so deposits could accumulate and never be paid out
+   *  (exactly how `o-ad-pool`'s equivalent ended up dead code). Same reasoning `generate-escrow.js` records:
+   *  the protocol address is held OFF the relay (ADR 0105 / #236) so nothing online can sign as it, and a
+   *  MINTED invitation is consumed by one offer, which would make settle a once-ever action.
+   *
+   *  Authority is therefore a HELD KEY presented per-intent and verified in-vat — never a stored role.
+   *  Whoever broadcasts is irrelevant (the submitter only sponsors gas); only a `settlerPub` signature over
+   *  THIS batch counts, and it cannot be redirected or replayed.
+   *
+   *  The settler gives and wants nothing from Zoe (the payout goes to each recipient's own depositFacet, not
+   *  the settler's seat) — release their seat immediately so a throw below can never strand it. */
+  const makeSettleBatchInvitation = () =>
       zcf.makeInvitation(async (settlerSeat, offerArgs) => {
         if (!settlerSeat.hasExited()) settlerSeat.exit();
-        const { batchId, poolId, totalAmount, recipients } = offerArgs || {};
+        const { batchId, poolId, totalAmount, recipients, sig } = offerArgs || {};
         if (!batchId || !poolId || totalAmount === undefined || totalAmount === null) {
           throw Error('batchId, poolId, totalAmount required');
         }
         if (!Array.isArray(recipients) || recipients.length === 0) throw Error('recipients required');
         const bKey = String(batchId);
         if (settledBatches.has(bKey)) throw Error(`batch already settled: ${bKey}`);
+        // Verify BEFORE any state change, so a refused settle leaves the pool exactly as it was.
+        if (!verifySig(settlerPub, settleBatchMsg(bKey, poolId, totalAmount, recipients), sig)) {
+          throw Error('settle not authorized (bad or missing signature)');
+        }
         const total = BigInt(totalAmount);
         if (total <= 0n) throw Error('totalAmount must be positive');
         const sum = recipients.reduce((acc, r) => acc + BigInt(r.value), 0n);
@@ -123,9 +156,18 @@ export const start = async (zcf, privateArgs) => {
         }
         await publish(poolId);
         return `settled:${bKey}:${total}`;
-      }, 'settleAttentionBatch'),
+      }, 'settleAttentionBatch');
+
+  // One facet, both verbs. There is deliberately no creatorFacet: an object capability the bootstrap
+  // promise space swallows is authority nobody can exercise (#599), and `settlerPub` already provides a
+  // strictly better gate — presented per-intent, scoped to one batch, and re-issuable without a redeploy.
+  const publicFacet = Far('AttentionPoolPublicFacet', {
+    makeDepositInvitation,
+    makeSettleBatchInvitation,
+    /** Current remaining balance for `poolId`. A scalar, so it survives an offer result. */
+    getPoolBalance: (poolId) => String(pools.get(poolId) ?? 0n),
   });
 
-  return harden({ publicFacet, creatorFacet });
+  return harden({ publicFacet });
 };
 harden(start);

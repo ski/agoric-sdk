@@ -2,11 +2,14 @@
   "consume": {
     "zoe": true,
     "agoricNames": true,
+    "agoricNamesAdmin": true,
     "board": true,
     "chainStorage": true,
     "namesByAddress": true
   },
-  "produce": {
-    "attentionPoolKit": true
+  "instance": {
+    "produce": {
+      "attentionPool": true
+    }
   }
 }

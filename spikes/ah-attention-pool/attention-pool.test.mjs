@@ -22,18 +22,51 @@
  *   no replay:                       settling the same batchId twice throws, and the pool is not drained
  *                                     twice.
  *   recipients must balance:         a recipients list that doesn't sum to totalAmount is refused.
- *   settle authority is the facet:  only the holder of `creatorFacet` can settle — never exposed on
- *                                     `publicFacet`.
+ *   settle authority is a HELD KEY:  settle is a PUBLIC invitation, so anyone may BROADCAST it (the
+ *                                     submitter only sponsors gas), but only a `settlerPub` signature over
+ *                                     THIS exact batch authorizes it — and a captured signature can't be
+ *                                     redirected to another pool/total/recipient set, nor replayed (#599).
  */
 import '@agoric/zoe/tools/prepare-test-env.js';
 import { E, Far } from '@endo/far';
 import bundleSource from '@endo/bundle-source';
 import { fileURLToPath } from 'node:url';
+import { generateKeyPairSync, sign as nodeSign } from 'node:crypto';
 import { makeIssuerKit, AmountMath } from '@agoric/ertp';
 import { makeZoeKitForTest } from '@agoric/zoe/tools/setup-zoe.js';
 
 const log = (...a) => console.log(...a);
 const MOI = 1_000_000n;
+
+// ── the settler's key: an Ed25519 keypair standing in for the platform agent key the worker holds ──
+// The signed bytes are rebuilt here INDEPENDENTLY of the contract (not imported from it), because the real
+// second implementation is the worker's in `routes/attention-pool.ts` — if those two canonicalizations can
+// ever drift, this test is where that has to show up. (Same discipline as generate-escrow.test.mjs.)
+const b64u = (b) => Buffer.from(b).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const { publicKey: settlerPubKey, privateKey: settlerPrivKey } = generateKeyPairSync('ed25519');
+const settlerPub = b64u(settlerPubKey.export({ type: 'spki', format: 'der' }).subarray(-32));
+const canon = (v) => {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return '[' + v.map(canon).join(',') + ']';
+  return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + canon(v[k])).join(',') + '}';
+};
+const settleSig = (batchId, poolId, totalAmount, recipients) =>
+  b64u(
+    nodeSign(
+      null,
+      Buffer.from(
+        canon({
+          batchId: String(batchId),
+          op: 'settleAttentionBatch',
+          poolId: String(poolId),
+          recipients: recipients.map((r) => ({ address: String(r.address), value: String(r.value) })),
+          totalAmount: String(totalAmount),
+        }),
+        'utf8',
+      ),
+      settlerPrivKey,
+    ),
+  );
 
 const { zoeService: zoe } = makeZoeKitForTest();
 const moi = makeIssuerKit('MOI');
@@ -76,13 +109,11 @@ const UNPROVISIONED = 'agoric1unprovisioned'; // never registered in namesByAddr
 // This is also precisely what `deploy-attention-pool-vps.sh` bundles, so test and deploy share one source.
 const bundle = await bundleSource(fileURLToPath(new URL('./attention-pool.contract.js', import.meta.url)));
 const installation = await E(zoe).install(bundle);
-// `creatorFacet` is handed back ONLY to whoever calls startInstance — never reachable any other way. In
-// production that caller is the worker, itself gated by k-of-n governance before it ever gets this far.
-const { instance, creatorFacet: cf } = await E(zoe).startInstance(
+const { instance } = await E(zoe).startInstance(
   installation,
   harden({ Asset: moi.issuer }),
   harden({}),
-  harden({ namesByAddress, storageNode }),
+  harden({ namesByAddress, storageNode, settlerPub }),
 );
 const pf = await E(zoe).getPublicFacet(instance);
 
@@ -110,9 +141,22 @@ const deposit = async (poolId, giveUist) => {
   }
   return { seat, threw, result };
 };
-const settle = async (facet, batchId, poolId, totalAmount, recipients) => {
-  const inv = await E(facet).makeSettleBatchInvitation();
-  const seat = await E(zoe).offer(inv, harden({}), undefined, harden({ batchId, poolId, totalAmount: String(totalAmount), recipients }));
+/** Settle a batch. `sig` defaults to a VALID signature over exactly these args; pass one explicitly to
+ *  forge/mismatch it. */
+const settle = async (batchId, poolId, totalAmount, recipients, sig = undefined) => {
+  const inv = await E(pf).makeSettleBatchInvitation();
+  const seat = await E(zoe).offer(
+    inv,
+    harden({}),
+    undefined,
+    harden({
+      batchId,
+      poolId,
+      totalAmount: String(totalAmount),
+      recipients,
+      sig: sig === undefined ? settleSig(batchId, poolId, totalAmount, recipients) : sig,
+    }),
+  );
   try {
     return { ok: true, result: await E(seat).getOfferResult() };
   } catch (e) {
@@ -132,7 +176,7 @@ check('depositor was NOT asked to wait on a recipient balance — the offer resu
 
 // ── 2. SETTLE PAYS THE REAL SPLIT ─────────────────────────────────────────────────────────────────────
 log('\n— settle pays every recipient and decrements the pool —');
-const s1 = await settle(cf, 'batch-1', 'tip:creator-a', 3n * MOI, [
+const s1 = await settle('batch-1', 'tip:creator-a', 3n * MOI, [
   { address: CREATOR, value: String((3n * MOI * 97n) / 100n) },
   { address: PROTOCOL, value: String((3n * MOI * 3n) / 100n) },
 ]);
@@ -146,31 +190,62 @@ check('projection reflects the drained pool', proj?.remainingUist === '0');
 // ── 3. NO REPLAY ───────────────────────────────────────────────────────────────────────────────────────
 log('\n— a settled batchId cannot be replayed —');
 await deposit('tip:creator-a', 1n * MOI); // refill so a replay attempt isn't ALSO rejected for insufficiency
-const replay = await settle(cf, 'batch-1', 'tip:creator-a', 1n * MOI, [{ address: CREATOR, value: String(1n * MOI) }]);
+const replay = await settle('batch-1', 'tip:creator-a', 1n * MOI, [{ address: CREATOR, value: String(1n * MOI) }]);
 check('re-using batch-1 is refused', !replay.ok && /already settled/.test(replay.reason));
 check('the refill is untouched by the refused replay', (await E(pf).getPoolBalance('tip:creator-a')) === String(1n * MOI));
 
 // ── 4. NO OVER-SETTLE: unlike a single-payer ceiling, this is a hard refusal (no refund target) ────────
 log('\n— settling more than the pool holds is refused, not clamped —');
-const over = await settle(cf, 'batch-2', 'tip:creator-a', 999n * MOI, [{ address: CREATOR, value: String(999n * MOI) }]);
+const over = await settle('batch-2', 'tip:creator-a', 999n * MOI, [{ address: CREATOR, value: String(999n * MOI) }]);
 check('over-ask settle is refused', !over.ok && /insufficient pool balance/.test(over.reason));
 check('pool untouched by the refused over-ask', (await E(pf).getPoolBalance('tip:creator-a')) === String(1n * MOI));
 
 // ── 5. RECIPIENTS MUST SUM TO totalAmount ─────────────────────────────────────────────────────────────
 log('\n— a mismatched recipients split is refused —');
-const mismatch = await settle(cf, 'batch-3', 'tip:creator-a', 1n * MOI, [{ address: CREATOR, value: String(1n * MOI - 1n) }]);
+const mismatch = await settle('batch-3', 'tip:creator-a', 1n * MOI, [{ address: CREATOR, value: String(1n * MOI - 1n) }]);
 check('mismatched sum is refused', !mismatch.ok && /must sum to totalAmount/.test(mismatch.reason));
 
 // ── 6. OFFER-SAFETY: an unresolvable recipient fails the WHOLE batch, nothing taken ─────────────────────
 log('\n— an unprovisioned recipient fails the whole batch, pool untouched —');
-const unsafe = await settle(cf, 'batch-4', 'tip:creator-a', 1n * MOI, [{ address: UNPROVISIONED, value: String(1n * MOI) }]);
+const unsafe = await settle('batch-4', 'tip:creator-a', 1n * MOI, [{ address: UNPROVISIONED, value: String(1n * MOI) }]);
 check('settle with an unprovisioned recipient throws', !unsafe.ok && /cannot receive/.test(unsafe.reason));
 check('pool was NOT drained by the failed batch', (await E(pf).getPoolBalance('tip:creator-a')) === String(1n * MOI));
-check('still fully retryable: a valid settle for the same amount now succeeds', (await settle(cf, 'batch-5', 'tip:creator-a', 1n * MOI, [{ address: CREATOR, value: String(1n * MOI) }])).ok);
+check('still fully retryable: a valid settle for the same amount now succeeds', (await settle('batch-5', 'tip:creator-a', 1n * MOI, [{ address: CREATOR, value: String(1n * MOI) }])).ok);
 
-// ── 7. SETTLE AUTHORITY IS THE FACET, NOT A PUBLIC CALL ──────────────────────────────────────────────────
-log('\n— settle is not reachable off publicFacet —');
-check('publicFacet has no settle invitation maker', typeof pf.makeSettleBatchInvitation === 'undefined');
+// ── 7. SETTLE AUTHORITY IS A HELD KEY, PRESENTED PER-INTENT (#599) ───────────────────────────────────
+// The v1 bug: settle lived on `creatorFacet`, which the core-eval swallowed into the promise space — so
+// nothing online could EVER pay a creator. It is now public + signature-gated. These checks prove that
+// making it reachable did NOT make it forgeable, and that every refusal leaves the money where it was.
+log('\n— settle is public but authorized only by a settlerPub signature over THIS batch —');
+await deposit('tip:creator-h', 2n * MOI);
+const legit = [{ address: CREATOR, value: String(2n * MOI) }];
+
+check('settle IS reachable on publicFacet (the whole point of #599)', typeof pf.makeSettleBatchInvitation === 'function');
+
+const forged = await settle('batch-f1', 'tip:creator-h', 2n * MOI, legit, b64u(Buffer.alloc(64)));
+check('a forged signature is refused', !forged.ok && /not authorized/.test(forged.reason));
+const missing = await settle('batch-f2', 'tip:creator-h', 2n * MOI, legit, '');
+check('a missing signature is refused', !missing.ok && /not authorized/.test(missing.reason));
+
+// A signature is bound to the batch id, the pool, the total AND the recipient split — so a captured one
+// cannot be re-aimed at a different pool, inflated, or redirected to another payee.
+const wrongBatch = await settle('batch-f3', 'tip:creator-h', 2n * MOI, legit, settleSig('batch-OTHER', 'tip:creator-h', 2n * MOI, legit));
+check('a signature for a DIFFERENT batchId is refused', !wrongBatch.ok && /not authorized/.test(wrongBatch.reason));
+const wrongPool = await settle('batch-f4', 'tip:creator-h', 2n * MOI, legit, settleSig('batch-f4', 'tip:creator-a', 2n * MOI, legit));
+check('a signature for a DIFFERENT pool is refused', !wrongPool.ok && /not authorized/.test(wrongPool.reason));
+const wrongTotal = await settle('batch-f5', 'tip:creator-h', 2n * MOI, legit, settleSig('batch-f5', 'tip:creator-h', 1n * MOI, legit));
+check('a signature for a DIFFERENT total is refused', !wrongTotal.ok && /not authorized/.test(wrongTotal.reason));
+const redirected = [{ address: PROTOCOL, value: String(2n * MOI) }];
+const wrongPayee = await settle('batch-f6', 'tip:creator-h', 2n * MOI, redirected, settleSig('batch-f6', 'tip:creator-h', 2n * MOI, legit));
+check('a signature cannot be REDIRECTED to another payee', !wrongPayee.ok && /not authorized/.test(wrongPayee.reason));
+
+check('money is STILL in the pool after every refused settle', (await E(pf).getPoolBalance('tip:creator-h')) === String(2n * MOI));
+const protoBefore = bal(PROTOCOL);
+check('the redirect target was never paid', protoBefore === (3n * MOI * 3n) / 100n);
+
+const good = await settle('batch-f7', 'tip:creator-h', 2n * MOI, legit);
+check('a correctly-signed settle succeeds', good.ok);
+check('and it actually paid the creator', (await E(pf).getPoolBalance('tip:creator-h')) === '0');
 
 // ── 8. SEPARATE POOLS DON'T LEAK INTO EACH OTHER ──────────────────────────────────────────────────────
 log('\n— pools are independent —');
