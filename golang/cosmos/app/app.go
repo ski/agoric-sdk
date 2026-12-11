@@ -201,15 +201,16 @@ type GaiaApp struct { // nolint: golint
 	interfaceRegistry types.InterfaceRegistry
 	txConfig          client.TxConfig
 
-	controllerInited bool
-	bootstrapNeeded  bool
-	swingsetPort     int
-	vbankPort        int
-	vibcPort         int
-	vstoragePort     int
-	vlocalchainPort  int
-	vtransferPort    int
-	zkVerifyPort     int
+	controllerInited   bool
+	bootstrapNeeded    bool
+	swingsetPort       int
+	vbankPort          int
+	vibcPort           int
+	vstoragePort       int
+	vlocalchainPort    int
+	vtransferPort      int
+	zkVerifyPort       int
+	zkVerifyEscrowPort int
 
 	upgradeDetails *upgradeDetails
 
@@ -720,6 +721,12 @@ func NewAgoricApp(
 	// reaches it via BridgeId.ZK_VERIFY.
 	app.zkVerifyPort = app.AgdServer.MustRegisterPortHandler("zkVerify", zkverify.NewReceiver())
 
+	// ADR 0184: second dial for the same verifier. The JS-side bridge manager asserts on
+	// duplicate scoped names ("Scoped bridge manager already registered") and exposes no
+	// unregister/lookup, so contract deploys register under their own name; both route to the
+	// identical stateless receiver.
+	app.zkVerifyEscrowPort = app.AgdServer.MustRegisterPortHandler("zkVerifyEscrow", zkverify.NewReceiver())
+
 	// create evidence keeper with router
 	evidenceKeeper := evidencekeeper.NewKeeper(
 		appCodec,
@@ -1043,13 +1050,14 @@ type cosmosInitAction struct {
 	UpgradeDetails  *upgradeDetails          `json:"upgradeDetails,omitempty"`
 	// CAVEAT: Every property ending in "Port" is saved in chain-main.js/portNums
 	// with a key consisting of this name with the "Port" stripped.
-	StoragePort     int `json:"storagePort"`
-	SwingsetPort    int `json:"swingsetPort"`
-	VbankPort       int `json:"vbankPort"`
-	VibcPort        int `json:"vibcPort"`
-	VlocalchainPort int `json:"vlocalchainPort"`
-	VtransferPort   int `json:"vtransferPort"`
-	ZkVerifyPort    int `json:"zkVerifyPort"`
+	StoragePort        int `json:"storagePort"`
+	SwingsetPort       int `json:"swingsetPort"`
+	VbankPort          int `json:"vbankPort"`
+	VibcPort           int `json:"vibcPort"`
+	VlocalchainPort    int `json:"vlocalchainPort"`
+	VtransferPort      int `json:"vtransferPort"`
+	ZkVerifyPort       int `json:"zkVerifyPort"`
+	ZkVerifyEscrowPort int `json:"zkVerifyEscrowPort"`
 }
 
 // Name returns the name of the App
@@ -1097,13 +1105,14 @@ func (app *GaiaApp) initController(ctx sdk.Context, bootstrap bool) {
 		SupplyCoins:    sdk.NewCoins(app.BankKeeper.GetSupply(ctx, "uist")),
 		UpgradeDetails: app.upgradeDetails,
 		// See CAVEAT in cosmosInitAction.
-		StoragePort:     app.vstoragePort,
-		SwingsetPort:    app.swingsetPort,
-		VbankPort:       app.vbankPort,
-		VibcPort:        app.vibcPort,
-		VlocalchainPort: app.vlocalchainPort,
-		VtransferPort:   app.vtransferPort,
-		ZkVerifyPort:    app.zkVerifyPort,
+		StoragePort:        app.vstoragePort,
+		SwingsetPort:       app.swingsetPort,
+		VbankPort:          app.vbankPort,
+		VibcPort:           app.vibcPort,
+		VlocalchainPort:    app.vlocalchainPort,
+		VtransferPort:      app.vtransferPort,
+		ZkVerifyPort:       app.zkVerifyPort,
+		ZkVerifyEscrowPort: app.zkVerifyEscrowPort,
 	}
 	// This uses `BlockingSend` as a friendly wrapper for `sendToController`
 	//
